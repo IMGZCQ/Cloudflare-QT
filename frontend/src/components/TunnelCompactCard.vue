@@ -5,6 +5,7 @@ import { useCopy } from '../composables/useCopy'
 import { useConfirm } from '../composables/useConfirm'
 import Icon from './Icon.vue'
 import TunnelBadge from './TunnelBadge.vue'
+import RetryCountdown from './RetryCountdown.vue'
 
 const props = defineProps<{ item: TunnelItem; busy: boolean }>()
 const emit = defineEmits<{
@@ -50,6 +51,13 @@ function onCardClick() {
       <TunnelBadge :id="item.id" :state="item.state" :version="item.faviconMtime" :dot-size="12" :icon-size="22" />
       <strong v-if="copied" class="name copied-text">已复制地址</strong>
       <strong v-else class="name" :title="item.name">{{ item.name }}</strong>
+      <RetryCountdown
+        v-if="item.nextRetryAt"
+        short
+        :next-retry-at="item.nextRetryAt"
+        :attempt="item.retryAttempt"
+        :total="item.retryMax"
+      />
       <span v-if="item.state === 'starting'" class="spinner"></span>
     </div>
 

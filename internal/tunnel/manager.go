@@ -28,8 +28,8 @@ const (
 // maxLogLines 每条隧道保留的最大日志行数
 const maxLogLines = 200
 
-// urlPattern 匹配 cloudflared 输出里的临时隧道地址
-var urlPattern = regexp.MustCompile(`https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com`)
+// urlPattern 匹配 cloudflared 输出里的临时隧道地址，捕获子域标签（如 xxx-yyy）
+var urlPattern = regexp.MustCompile(`https://([a-z0-9][a-z0-9-]*)\.trycloudflare\.com`)
 
 // Item 前端展示用的隧道视图（配置 + 运行态）
 type Item struct {
@@ -39,27 +39,36 @@ type Item struct {
 	PID          int    `json:"pid"`
 	StartedAt    int64  `json:"startedAt"`
 	LastError    string `json:"lastError"`
+	RetryAttempt int    `json:"retryAttempt"` // 当前限流退避重试的序号，0 表示没有排队重试
+	RetryMax     int    `json:"retryMax"`     // 限流退避重试总次数
+	NextRetryAt  int64  `json:"nextRetryAt"`  // 下次自动重试的时间（Unix 秒），0 表示未排队
 	FaviconMtime int64  `json:"faviconMtime"` // favicon 文件修改时间，0 表示未缓存；前端用它做版本号破缓存
 }
 
 // instance 单条隧道的运行态
 type instance struct {
-	mu         sync.Mutex
-	state      State
-	url        string
-	pid        int
-	startedAt  int64
-	lastError  string
-	logs       *logbuf.RingWriter
-	cmd        *exec.Cmd
-	proxy      *localProxy
-	stopping   bool
-	failReason string             // 已从 cloudflared 输出识别出的具体失败原因（如限流）
-	queued     bool               // 已排入自动启动队列，尚未轮到
-	pending    bool               // 后台启动任务进行中
-	requeue    bool               // 后台启动期间配置又变了，需再跑一轮
-	cancel     context.CancelFunc // 取消后台启动任务
-	exitCh     chan struct{}      // wait() 通知 Start() 进程已退出；每轮 Start 重建
+	mu          sync.Mutex
+	state       State
+	url         string
+	pid         int
+	startedAt   int64
+	lastError   string
+	logs        *logbuf.RingWriter
+	cmd         *exec.Cmd
+	proxy       *localProxy
+	stopping    bool
+	failReason  string             // 已从 cloudflared 输出识别出的具体失败原因（如限流）
+	rateLimited bool               // 本轮启动因 Cloudflare 限流失败，需退避重试
+	queued      bool               // 已排入自动启动队列，尚未轮到
+	pending     bool               // 后台启动任务进行中
+	requeue     bool               // 后台启动期间配置又变了，需再跑一轮
+	cancel      context.CancelFunc // 取消后台启动任务
+	exitCh      chan struct{}      // wait() 通知 Start() 进程已退出；每轮 Start 重建
+
+	retryAttempt int                // 已安排的限流退避重试次数
+	nextRetryAt  int64              // 下次自动重试的时间（Unix 秒），0 表示无
+	retryCancel  context.CancelFunc // 取消排队中的重试
+	retrySeq     int                // 重试定时器代号，用于识别已失效的定时器
 }
 
 // appendLog 追加一行日志；时间前缀在写入前拼好，环形缓冲内只存纯文本。
@@ -208,7 +217,9 @@ func (m *Manager) List() []Item {
 }
 
 func (m *Manager) itemOf(cfg store.Tunnel) Item {
-	state, url, pid, startedAt, lastErr := m.getInstance(cfg.ID).snapshot()
+	in := m.getInstance(cfg.ID)
+	state, url, pid, startedAt, lastErr := in.snapshot()
+	retryAttempt, retryMax, nextRetryAt := in.retrySnapshot()
 	_, favMtime := m.FaviconInfo(cfg.ID)
 	return Item{
 		Tunnel:       cfg,
@@ -217,6 +228,9 @@ func (m *Manager) itemOf(cfg store.Tunnel) Item {
 		PID:          pid,
 		StartedAt:    startedAt,
 		LastError:    lastErr,
+		RetryAttempt: retryAttempt,
+		RetryMax:     retryMax,
+		NextRetryAt:  nextRetryAt,
 		FaviconMtime: favMtime,
 	}
 }
@@ -270,6 +284,12 @@ func (m *Manager) Update(id string, cfg store.Tunnel) (Item, error) {
 	saved, err := m.st.Update(id, cfg)
 	if err != nil {
 		return Item{}, err
+	}
+
+	// 配置已变更，取消排队中的限流自动重试（若需要重启，会由下面的 startAsync 重新排定）
+	in := m.getInstance(id)
+	if in.clearRetry() {
+		in.appendLog("配置已修改，已取消排队中的自动重试")
 	}
 
 	// 目标地址变化时重新抓取 favicon（ensureFavicon 内部做 hash 去重）

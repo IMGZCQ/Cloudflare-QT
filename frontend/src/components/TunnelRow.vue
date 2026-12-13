@@ -6,6 +6,7 @@ import { useConfirm } from '../composables/useConfirm'
 import { maskUrl } from '../utils'
 import Icon from './Icon.vue'
 import TunnelBadge from './TunnelBadge.vue'
+import RetryCountdown from './RetryCountdown.vue'
 
 const props = defineProps<{ item: TunnelItem; busy: boolean }>()
 const emit = defineEmits<{ start: []; stop: []; pause: []; resume: []; edit: []; remove: []; logs: [] }>()
@@ -57,6 +58,9 @@ const { confirming, doConfirm } = useConfirm(
         <span v-if="copyTip" class="tip">{{ copyTip }}</span>
       </div>
       <div v-else-if="item.lastError" class="err">{{ item.lastError }}</div>
+      <div v-if="item.nextRetryAt" class="retry-line">
+        <RetryCountdown :next-retry-at="item.nextRetryAt" :attempt="item.retryAttempt" :total="item.retryMax" />
+      </div>
     </div>
     <div v-if="confirming" class="ops confirm">
       <button :disabled="busy" @click="confirming = ''">取消</button>
@@ -201,6 +205,10 @@ const { confirming, doConfirm } = useConfirm(
   margin-top: 6px;
   color: var(--err-text);
   font-size: 12px;
+}
+
+.retry-line {
+  margin-top: 4px;
 }
 
 .mini {

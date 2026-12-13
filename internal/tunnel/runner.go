@@ -36,14 +36,50 @@ var ErrUpdating = errors.New("内核更新中，请稍候再试")
 // startWaitURL 等待 cloudflared 就绪（临时域名或连接注册成功）的最长时间
 const startWaitURL = 30 * time.Second
 
+// startGap 批量启动时相邻两条隧道之间的间隔。
+// trycloudflare 的临时隧道创建有频率限制，连续秒开会被判定为滥用并返回 429，故串行启动需留出间隔。
+const startGap = 3 * time.Second
+
+// retryDelays 因限流启动失败后的退避重试间隔，依次对应第 1~4 次自动重试
+var retryDelays = [...]time.Duration{
+	1 * time.Minute,
+	3 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+}
+
 // registeredPattern 匹配命名隧道与 Cloudflare 边缘连接建立的日志（命名隧道没有临时域名输出）
 var registeredPattern = regexp.MustCompile(`Registered tunnel connection`)
 
 // configPattern 匹配命名隧道云端下发配置的日志行，捕获其中转义后的 JSON 配置（含 ingress 主机名）
 var configPattern = regexp.MustCompile(`Updated to new configuration config="(.*)"`)
 
-// Start 启动临时隧道：cloudflared tunnel --protocol http2 --url <target>
+// Start 启动单条隧道。除启动本身外还负责限流重试调度：
+// 成功时清空重试计数，因 Cloudflare 限流（429/1015）失败时按 retryDelays 排队下一次重试。
 func (m *Manager) Start(ctx context.Context, id string) error {
+	in := m.getInstance(id)
+	// 用户手动启动抢先时，取消排队中的自动重试（重试计数保留，失败后继续按原进度退避）
+	if in.cancelPendingRetry() {
+		in.appendLog("已取消排队中的自动重试，改为立即启动")
+	}
+	in.mu.Lock()
+	in.rateLimited = false
+	in.mu.Unlock()
+
+	err := m.startOnce(ctx, id)
+	if err == nil {
+		in.clearRetry()
+		return nil
+	}
+	if !m.scheduleRetryIfLimited(id, in, err) {
+		// 非限流失败（配置错误、进程缺失等）：清空重试进度，下次限流从 1 分钟重新开始
+		in.clearRetry()
+	}
+	return err
+}
+
+// startOnce 执行一次启动：拉起 cloudflared，等待临时域名或连接注册成功
+func (m *Manager) startOnce(ctx context.Context, id string) error {
 	// 内核更新期间禁止启动隧道，避免旧进程占用可执行文件导致更新下载失败
 	if atomic.LoadInt32(&m.updating) == 1 {
 		return ErrUpdating
@@ -187,6 +223,113 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	}
 }
 
+// scheduleRetryIfLimited 仅在“因 Cloudflare 限流导致启动失败”时安排退避重试；
+// 配置错误、进程缺失等普通失败不重试，避免无意义地反复拉起。返回是否按限流处理。
+func (m *Manager) scheduleRetryIfLimited(id string, in *instance, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrUpdating) {
+		return false
+	}
+	in.mu.Lock()
+	// 用户停止时 wait() 会把状态置为 Stopped，此时不应再排队重试
+	limited := in.rateLimited && in.state == StateError
+	in.mu.Unlock()
+	if !limited {
+		return false
+	}
+	// 隧道已被删除则放弃重试
+	if _, ok := m.st.Get(id); !ok {
+		return true
+	}
+	m.scheduleRetry(id, in)
+	return true
+}
+
+// scheduleRetry 按 retryDelays 安排下一次自动重试；次数用尽后停止并提示手动启动。
+// 重试任务使用独立上下文，用户停止/删除/改配置时通过 cancelPendingRetry 取消。
+func (m *Manager) scheduleRetry(id string, in *instance) {
+	in.mu.Lock()
+	if in.retryCancel != nil {
+		// 已有排队中的重试，不重复安排
+		in.mu.Unlock()
+		return
+	}
+	if in.retryAttempt >= len(retryDelays) {
+		in.retryAttempt = 0
+		in.nextRetryAt = 0
+		in.mu.Unlock()
+		in.appendLog(fmt.Sprintf("自动重试已达上限（%d 次），已停止重试，请稍后手动启动", len(retryDelays)))
+		return
+	}
+	delay := retryDelays[in.retryAttempt]
+	in.retryAttempt++
+	attempt := in.retryAttempt
+	in.nextRetryAt = time.Now().Add(delay).Unix()
+	ctx, cancel := context.WithCancel(context.Background())
+	in.retryCancel = cancel
+	in.retrySeq++
+	seq := in.retrySeq
+	in.mu.Unlock()
+
+	in.appendLog(fmt.Sprintf("将在 %d 分钟后进行第 %d/%d 次自动重试", int(delay.Minutes()), attempt, len(retryDelays)))
+
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return
+		}
+		in.mu.Lock()
+		// 期间被用户停止/删除/改配置（seq 已变）则放弃本轮
+		stale := in.retrySeq != seq
+		if !stale {
+			in.retryCancel = nil
+			in.nextRetryAt = 0
+		}
+		in.mu.Unlock()
+		if stale {
+			return
+		}
+		in.appendLog(fmt.Sprintf("开始第 %d/%d 次自动重试", attempt, len(retryDelays)))
+		m.startAsync(id)
+	}()
+}
+
+// retrySnapshot 返回排队中的重试信息；没有排队时返回零值
+func (in *instance) retrySnapshot() (attempt, max int, nextRetryAt int64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.retryCancel == nil {
+		return 0, 0, 0
+	}
+	return in.retryAttempt, len(retryDelays), in.nextRetryAt
+}
+
+// cancelPendingRetry 取消尚未触发的自动重试定时器，重试计数保留；返回是否确实取消了排队
+func (in *instance) cancelPendingRetry() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.retryCancel == nil {
+		return false
+	}
+	in.retryCancel()
+	in.retryCancel = nil
+	in.retrySeq++
+	in.nextRetryAt = 0
+	return true
+}
+
+// clearRetry 取消排队中的自动重试并清零计数（启动成功、停止、删除、修改配置时调用）；
+// 返回是否确实取消了排队中的重试
+func (in *instance) clearRetry() bool {
+	cancelled := in.cancelPendingRetry()
+	in.mu.Lock()
+	in.retryAttempt = 0
+	in.mu.Unlock()
+	return cancelled
+}
+
 // startAsync 在后台重启隧道，调用方立即返回，状态由前端轮询收敛。
 // 后台任务运行期间对外统一呈现“启动中”，期间再次触发只会排队一次。
 func (m *Manager) startAsync(id string) {
@@ -256,6 +399,9 @@ func (m *Manager) Stop(id string) error {
 	in.requeue = false
 	in.dropRunCtx()
 	in.mu.Unlock()
+	if in.clearRetry() {
+		in.appendLog("已取消排队中的自动重试")
+	}
 	return m.stopProcess(id)
 }
 
@@ -313,7 +459,8 @@ func (m *Manager) stopProcess(id string) error {
 
 // StartAll 启动所有标记了自动启动的隧道。
 // 先把待启动的隧道全部标记为"启动中"（queued=true，由 snapshot 转为对外状态），
-// 再逐一启动；启动期间用户手动停止/删除会清 queued，循环时跳过。
+// 再逐一启动，相邻两条之间间隔 startGap，避免瞬间批量建隧道被 Cloudflare 限流；
+// 启动期间用户手动停止/删除会清 queued，循环时跳过。
 func (m *Manager) StartAll(ctx context.Context) {
 	cfgs := m.st.List()
 	for _, cfg := range cfgs {
@@ -326,22 +473,52 @@ func (m *Manager) StartAll(ctx context.Context) {
 		in.mu.Unlock()
 	}
 
+	first := true
 	for _, cfg := range cfgs {
 		if !cfg.AutoStart {
 			continue
 		}
 		in := m.getInstance(cfg.ID)
+		// 首条立即启动；其余先等待间隔。等待期间保持 queued=true，界面连续显示"启动中"，不闪"已停止"。
+		// 上下文取消（程序退出）时清掉剩余排队标记直接返回，避免卡在"启动中"
+		if !first && !waitStartGap(ctx) {
+			m.clearQueued(cfgs)
+			return
+		}
+		first = false
+		// 真正启动前才清 queued；排队期间被手动停止/删除的隧道 queued 已为 false，直接跳过
 		in.mu.Lock()
 		queued := in.queued
 		in.queued = false
 		in.mu.Unlock()
 		if !queued {
-			// 排队期间被手动停止或删除，不再自动启动
 			continue
 		}
 		if err := m.Start(ctx, cfg.ID); err != nil {
 			in.appendLog("自动启动失败: " + err.Error())
 		}
+	}
+}
+
+// waitStartGap 等待相邻两次启动之间的间隔；上下文取消时返回 false
+func waitStartGap(ctx context.Context) bool {
+	timer := time.NewTimer(startGap)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// clearQueued 清掉尚未轮到的自动启动排队标记，避免界面一直停留在"启动中"
+func (m *Manager) clearQueued(cfgs []store.Tunnel) {
+	for _, cfg := range cfgs {
+		in := m.getInstance(cfg.ID)
+		in.mu.Lock()
+		in.queued = false
+		in.mu.Unlock()
 	}
 }
 
@@ -427,9 +604,11 @@ func scanOutput(r io.Reader, in *instance, readyCh chan<- string, named bool) {
 		if reason := classifyFailure(line); reason != "" {
 			in.mu.Lock()
 			in.failReason = reason
+			// 标记为限流失败，启动结束后据此决定是否退避重试
+			in.rateLimited = true
 			in.mu.Unlock()
 		}
-		if url := urlPattern.FindString(line); url != "" {
+		if url := quickTunnelURL(line); url != "" {
 			select {
 			case readyCh <- url:
 			default:
@@ -497,6 +676,44 @@ func parseHostname(line string) string {
 		}
 	}
 	return ""
+}
+
+// reservedQuickHosts trycloudflare.com 下的固定域名（API/官网等），不是 cloudflared 分配的临时子域
+var reservedQuickHosts = map[string]bool{
+	"api": true, "www": true, "login": true, "dash": true, "account": true,
+	"update": true, "cdn": true, "static": true, "docs": true, "support": true,
+	"status": true, "blog": true, "help": true, "developers": true,
+}
+
+// errorLinePattern 匹配 cloudflared 错误日志：级别标记、失败文案或 HTTP 报错
+var errorLinePattern = regexp.MustCompile(`(?i)\b(ERR|ERRO|ERROR|FATAL|FAILED)\b|http status \d{3}`)
+
+// isErrorOutput 判断该行是否为错误输出。
+// 错误行里的地址（如请求失败的 API 端点）不是隧道地址，不能据此判定隧道就绪。
+func isErrorOutput(line string) bool {
+	return classifyFailure(line) != "" || errorLinePattern.MatchString(line)
+}
+
+// quickTunnelURL 从输出行中提取临时隧道地址；错误行或非随机子域返回空串。
+// 必须排除错误输出：限流报错形如 Post "https://api.trycloudflare.com/tunnel": HTTP status 429 …
+func quickTunnelURL(line string) string {
+	if isErrorOutput(line) {
+		return ""
+	}
+	m := urlPattern.FindStringSubmatch(line)
+	if m == nil || !isQuickTunnelLabel(m[1]) {
+		return ""
+	}
+	return "https://" + m[1] + ".trycloudflare.com"
+}
+
+// isQuickTunnelLabel 判断子域标签是否为 cloudflared 随机分配的隧道名：
+// 随机名由多个单词用连字符拼接且较长，固定域名（api、www、update 等）较短且不含连字符
+func isQuickTunnelLabel(label string) bool {
+	if label == "" || reservedQuickHosts[label] {
+		return false
+	}
+	return strings.Contains(label, "-") || len(label) >= 8
 }
 
 // classifyFailure 从 cloudflared 输出中识别明确的失败原因，返回友好提示；无法识别返回空串

@@ -6,6 +6,7 @@ import { useConfirm } from '../composables/useConfirm'
 import { maskUrl } from '../utils'
 import Icon from './Icon.vue'
 import TunnelBadge from './TunnelBadge.vue'
+import RetryCountdown from './RetryCountdown.vue'
 
 const props = defineProps<{ item: TunnelItem; busy: boolean }>()
 const emit = defineEmits<{
@@ -96,6 +97,10 @@ const { confirming, doConfirm } = useConfirm(
       <a ref="urlRef" :href="item.url" target="_blank" rel="noreferrer">{{ maskUrl(item.url) }}</a>
     </div>
     <div v-else-if="item.lastError" class="err">{{ item.lastError }}</div>
+
+    <div v-if="item.nextRetryAt" class="retry-line">
+      <RetryCountdown :next-retry-at="item.nextRetryAt" :attempt="item.retryAttempt" :total="item.retryMax" />
+    </div>
 
     <div v-if="confirming" class="confirm">
       <div class="confirm-ops">

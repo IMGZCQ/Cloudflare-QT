@@ -21,6 +21,10 @@ export interface TunnelItem {
   pid: number
   startedAt: number
   lastError: string
+  // 限流退避重试：nextRetryAt 为下次重试时间（Unix 秒，0 表示没有排队重试）
+  retryAttempt: number
+  retryMax: number
+  nextRetryAt: number
   faviconMtime: number
 }
 
