@@ -1,24 +1,47 @@
 <script setup lang="ts">
-import { reactive, watch } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import type { TunnelItem, TunnelPayload, TunnelType } from '../api'
 
 const props = defineProps<{ editing: TunnelItem | null }>()
-const emit = defineEmits<{ submit: [TunnelPayload]; cancel: [] }>()
+const emit = defineEmits<{
+  submit: [TunnelPayload]
+  cancel: []
+  'request-reset': []
+}>()
 
 const form = reactive({
   name: '',
-  type: 'quick' as TunnelType,
+  type: 'srvus' as TunnelType,
   token: '',
   target: 'http://127.0.0.1:5666',
   edgeIpVersion: '4',
   autoStart: false,
 })
 
+const isNamed = computed(() => form.type === 'named')
+const isSrvus = computed(() => form.type === 'srvus')
+// 命名隧道的连接方式与配置强绑定，创建后不可更改；快捷隧道与 SRV.US 隧道允许互转
+const typeLocked = computed(() => props.editing?.type === 'named')
+const typeOptions = computed<{ value: TunnelType; label: string }[]>(() => {
+  if (props.editing?.type === 'named') return [{ value: 'named', label: '命名隧道' }]
+  if (props.editing) {
+    return [
+      { value: 'quick', label: '快捷隧道' },
+      { value: 'srvus', label: 'SRV.US隧道' },
+    ]
+  }
+  return [
+    { value: 'quick', label: '快捷隧道' },
+    { value: 'named', label: '命名隧道' },
+    { value: 'srvus', label: 'SRV.US隧道' },
+  ]
+})
+
 watch(
   () => props.editing,
   (item) => {
     form.name = item?.name ?? ''
-    form.type = item?.type ?? 'quick'
+    form.type = item?.type ?? 'srvus'
     form.token = item?.token ?? ''
     form.target = item ? `${item.scheme}://${item.host}:${item.port}${item.path}` : 'http://127.0.0.1:5666'
     form.edgeIpVersion = item?.edgeIpVersion || '4'
@@ -32,7 +55,7 @@ function submit() {
     name: form.name,
     type: form.type,
     token: form.type === 'named' ? form.token : '',
-    target: form.type === 'quick' ? form.target : '',
+    target: form.type === 'named' ? '' : form.target,
     edgeIpVersion: form.edgeIpVersion,
     autoStart: form.autoStart,
   } as TunnelPayload)
@@ -71,12 +94,15 @@ function onTokenPaste(e: ClipboardEvent) {
       </label>
       <label>
         <span>隧道类型</span>
-        <select v-model="form.type" :disabled="!!props.editing" :title="props.editing ? '隧道类型创建后不可更改' : ''">
-          <option value="quick">快捷隧道</option>
-          <option value="named">命名隧道</option>
+        <select
+          v-model="form.type"
+          :disabled="typeLocked"
+          :title="typeLocked ? '命名隧道创建后不可更改类型' : props.editing ? '快捷隧道与 SRV.US隧道可互转' : ''"
+        >
+          <option v-for="opt in typeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
         </select>
       </label>
-      <label>
+      <label v-if="!isSrvus">
         <span>隧道连接方式</span>
         <select v-model="form.edgeIpVersion">
           <option value="auto">自动</option>
@@ -84,7 +110,7 @@ function onTokenPaste(e: ClipboardEvent) {
           <option value="6">IPv6</option>
         </select>
       </label>
-      <label v-if="form.type === 'quick'">
+      <label v-if="!isNamed">
         <span>输入地址（协议://地址:端口/路径 等）</span>
         <input v-model="form.target" placeholder="http://127.0.0.1:8080" required />
       </label>
@@ -98,7 +124,17 @@ function onTokenPaste(e: ClipboardEvent) {
           @blur="form.token = extractToken(form.token)"
         />
       </label>
+      <button
+        v-if="isSrvus"
+        type="button"
+        class="danger reset-domain"
+        title="重新生成 SRV.US 密钥，重置所有 SRV.US 隧道的域名"
+        @click="emit('request-reset')"
+      >重置SRV.US域名</button>
     </div>
+    <p v-if="isSrvus" class="hint">
+      SRV.US隧道不支持路径前缀，地址中的路径部分会被忽略；公网域名由 SSH 密钥与隧道序号固定，重启后保持不变。
+    </p>
     <label class="check">
       <input v-model="form.autoStart" type="checkbox" />
       <span>立即启动 并 自动启动</span>
@@ -156,6 +192,12 @@ label + label {
   cursor: not-allowed;
 }
 
+.reset-domain {
+  align-self: end;
+  justify-self: end;
+  white-space: nowrap;
+}
+
 @media (max-width: 720px) {
   .grid {
     grid-template-columns: 1fr;
@@ -165,6 +207,13 @@ label + label {
 label span {
   color: var(--muted);
   font-size: 12px;
+}
+
+.hint {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .check {

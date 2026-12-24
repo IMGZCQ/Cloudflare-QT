@@ -1,20 +1,12 @@
 package tunnel
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
-	"regexp"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
-	"cfquicktunnel/internal/config"
 	"cfquicktunnel/internal/store"
 )
 
@@ -33,6 +25,9 @@ var ErrNotPausable = errors.New("命名隧道不支持暂停，请使用启动/�
 // ErrUpdating 内核更新中，禁止启动隧道
 var ErrUpdating = errors.New("内核更新中，请稍候再试")
 
+// ErrSrvusResetting 正在重置 SRV.US 域名（轮换 SSH 密钥），禁止启动隧道
+var ErrSrvusResetting = errors.New("正在重置 SRV.US 域名，请稍候再试")
+
 // startWaitURL 等待 cloudflared 就绪（临时域名或连接注册成功）的最长时间
 const startWaitURL = 30 * time.Second
 
@@ -48,12 +43,6 @@ var retryDelays = [...]time.Duration{
 	15 * time.Minute,
 }
 
-// registeredPattern 匹配命名隧道与 Cloudflare 边缘连接建立的日志（命名隧道没有临时域名输出）
-var registeredPattern = regexp.MustCompile(`Registered tunnel connection`)
-
-// configPattern 匹配命名隧道云端下发配置的日志行，捕获其中转义后的 JSON 配置（含 ingress 主机名）
-var configPattern = regexp.MustCompile(`Updated to new configuration config="(.*)"`)
-
 // Start 启动单条隧道。除启动本身外还负责限流重试调度：
 // 成功时清空重试计数，因 Cloudflare 限流（429/1015）失败时按 retryDelays 排队下一次重试。
 func (m *Manager) Start(ctx context.Context, id string) error {
@@ -62,9 +51,6 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	if in.cancelPendingRetry() {
 		in.appendLog("已取消排队中的自动重试，改为立即启动")
 	}
-	in.mu.Lock()
-	in.rateLimited = false
-	in.mu.Unlock()
 
 	err := m.startOnce(ctx, id)
 	if err == nil {
@@ -72,28 +58,42 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 		return nil
 	}
 	if !m.scheduleRetryIfLimited(id, in, err) {
-		// 非限流失败（配置错误、进程缺失等）：清空重试进度，下次限流从 1 分钟重新开始
+		// 非限流失败（配置错误、连接失败等）：清空重试进度，下次限流从 1 分钟重新开始
 		in.clearRetry()
 	}
 	return err
 }
 
-// startOnce 执行一次启动：拉起 cloudflared，等待临时域名或连接注册成功
+// startOnce 执行一次启动：按隧道类型选择 provider，等待公网地址就绪
 func (m *Manager) startOnce(ctx context.Context, id string) error {
-	// 内核更新期间禁止启动隧道，避免旧进程占用可执行文件导致更新下载失败
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 内核更新期间禁止启动隧道，避免旧进程占用可执行文件导致更新失败
 	if atomic.LoadInt32(&m.updating) == 1 {
 		return ErrUpdating
+	}
+	// 重置 SRV.US 域名（轮换 SSH 密钥）期间禁止启动，避免新连接仍使用旧密钥
+	if atomic.LoadInt32(&m.resetSrv) == 1 {
+		return ErrSrvusResetting
 	}
 	cfg, ok := m.st.Get(id)
 	if !ok {
 		return store.ErrNotFound
 	}
-	if err := m.bin.Ensure(ctx); err != nil {
-		return err
+	// SRV.US 隧道使用内置 SSH 客户端，不依赖 cloudflared
+	if !cfg.IsSrvus() {
+		if err := m.bin.Ensure(ctx); err != nil {
+			return err
+		}
 	}
 
 	in := m.getInstance(id)
 	in.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		in.mu.Unlock()
+		return err
+	}
 	if in.state == StateRunning || in.state == StateStarting || in.state == StatePaused {
 		in.mu.Unlock()
 		return ErrAlreadyRunning
@@ -101,139 +101,137 @@ func (m *Manager) startOnce(ctx context.Context, id string) error {
 	in.state = StateStarting
 	in.url = ""
 	in.lastError = ""
-	in.failReason = ""
 	in.stopping = false
 	in.exitCh = make(chan struct{})
 	in.mu.Unlock()
 
-	// 快捷隧道在 cloudflared 与本地服务之间插入本地代理，用于随时暂停/恢复且不丢失域名；
-	// 命名隧道（Token 模式）的 ingress 由 Cloudflare 云端下发，本地无法插入代理，故不支持暂停。
-	named := cfg.IsNamed()
-	baseArgs := []string{"tunnel", "--no-autoupdate", "--protocol", "auto", "--edge-ip-version", cfg.EdgeIPArg(), "--retries", "20"}
-
+	// 快捷隧道与 SRV.US 隧道在隧道与本地服务之间插入本地代理，用于随时暂停/恢复且不丢失地址；
+	// 命名隧道（Token 模式）的 ingress 由云端下发，本地无法插入代理，故不支持暂停。
 	var proxy *localProxy
-	var args []string
-	if named {
-		args = append(baseArgs, "run", "--token", cfg.Token)
-	} else {
+	localAddr := ""
+	if !cfg.IsNamed() {
 		proxy = newLocalProxy(cfg.Target())
-		proxyAddr, err := proxy.start()
+		addr, err := proxy.start()
 		if err != nil {
 			m.markError(in, err)
 			return err
 		}
-		args = append(baseArgs, "--url", proxyAddr)
+		localAddr = addr
 	}
 
-	cmd := exec.Command(config.CloudflaredPath(), args...)
-	hideWindow(cmd)
-	stdout, err := cmd.StdoutPipe()
+	in.mu.Lock()
+	in.proxy = proxy
+	in.mu.Unlock()
+
+	// 分隔历史日志，便于区分新一轮启动
+	in.appendLog("────────── 启动隧道 ──────────")
+
+	prov, url, err := m.startWithFallback(ctx, in, cfg, localAddr)
 	if err != nil {
 		proxy.stop()
-		m.markError(in, err)
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		proxy.stop()
-		m.markError(in, err)
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		proxy.stop()
-		m.markError(in, err)
+		if prov != nil {
+			prov.Stop()
+		}
+		in.mu.Lock()
+		if in.prov == prov {
+			in.prov = nil
+		}
+		if in.proxy == proxy {
+			in.proxy = nil
+		}
+		stopping := in.stopping
+		in.pid = 0
+		if stopping {
+			// 启动过程中用户已点击停止，不回显错误
+			in.state = StateStopped
+			in.lastError = ""
+		}
+		in.mu.Unlock()
+		if !stopping {
+			m.markError(in, err)
+		}
 		return err
 	}
 
 	in.mu.Lock()
-	in.cmd = cmd
-	in.proxy = proxy
-	in.pid = cmd.Process.Pid
-	in.startedAt = time.Now().Unix()
+	in.prov = prov
+	in.url = url
+	in.pid = prov.PID()
+	in.state = StateRunning
+	if proxy != nil && cfg.Paused {
+		// 恢复暂停偏好：地址照常分配，访客看到维护页面
+		proxy.setPaused(true)
+		in.state = StatePaused
+	}
 	exitCh := in.exitCh
 	in.mu.Unlock()
-	// 分隔历史日志，便于区分新一轮启动
-	in.appendLog("────────── 启动隧道 ──────────")
-	if named {
-		in.appendLog("启动 cloudflared 命名隧道（Token 模式）")
-	} else {
-		in.appendLog("启动 cloudflared，目标 " + cfg.Target())
+
+	if url != "" {
+		in.appendLog("隧道地址: " + url)
+	} else if cfg.IsNamed() {
+		in.appendLog("命名隧道连接已建立")
 	}
 
-	// 快捷隧道等待临时域名，命名隧道等待连接注册成功；两路都扫描以适配版本差异
-	readyCh := make(chan string, 1)
-	go scanOutput(stdout, in, readyCh, named)
-	go scanOutput(stderr, in, readyCh, named)
-	go m.wait(in, cmd, exitCh)
+	go m.wait(in, prov, exitCh)
+	return nil
+}
 
-	select {
-	case url := <-readyCh:
-		in.mu.Lock()
-		in.url = url
-		if !named && cfg.Paused {
-			// 恢复暂停偏好：域名照常分配，访客看到维护页面
-			proxy.setPaused(true)
-			in.state = StatePaused
-		} else {
-			in.state = StateRunning
-		}
-		in.mu.Unlock()
-		if url != "" {
-			in.appendLog("隧道地址: " + url)
-		} else {
-			in.appendLog("命名隧道连接已建立")
-		}
-		return nil
-	case <-exitCh:
-		// 进程已退出（崩溃/被强杀），wait() 已把真实原因写进 lastError
-		in.mu.Lock()
-		reason := in.failReason
-		if reason == "" {
-			reason = in.lastError
-		}
-		if reason == "" {
-			reason = "cloudflared 意外退出"
-		}
-		in.mu.Unlock()
-		return errors.New(reason)
-	case <-time.After(startWaitURL):
-		// 已识别出具体原因（如限流）时直接用它，而不是笼统的"查看日志"；
-		// 若 wait() 已把状态置为 Error 并写入了友好文案，直接复用，避免重复打日志
-		in.mu.Lock()
-		reason := in.failReason
-		alreadyMarked := in.state == StateError && in.lastError != ""
-		in.mu.Unlock()
-		if reason == "" {
-			if named {
-				reason = "等待命名隧道连接超时，请检查 Token 是否正确"
-			} else {
-				reason = "等待隧道地址超时，请查看日志"
-			}
-		}
-		err := errors.New(reason)
-		// 只停进程，不动 pending/requeue，避免把排队中的下一轮重启一起取消
-		m.stopProcess(id)
-		if !alreadyMarked {
-			m.markError(in, err)
-		}
-		return err
-	case <-ctx.Done():
-		m.stopProcess(id)
-		return ctx.Err()
+// startWithFallback 启动当前隧道接入。快捷隧道因 Cloudflare 限流（429/1015）失败时，
+// 立即在同一隧道上改用稳定域名的 SRV.US 接入，不让用户等待退避重试；
+// SRV.US 也起不来时仍按限流错误返回，交给原有退避重试在下一轮先试快捷隧道、再切换。
+// 返回最终 provider（可能已创建但启动失败）、公网地址，以及错误。
+func (m *Manager) startWithFallback(ctx context.Context, in *instance, cfg store.Tunnel, localAddr string) (provider, string, error) {
+	prov := m.newProvider(cfg, localAddr, in)
+	in.mu.Lock()
+	in.prov = prov
+	in.mu.Unlock()
+
+	url, err := prov.Start(ctx)
+	if err == nil || !cfg.IsQuick() {
+		return prov, url, err
 	}
+	var limited *rateLimitError
+	if !errors.As(err, &limited) {
+		return prov, "", err
+	}
+
+	prov.Stop()
+	in.appendLog("快捷隧道被 Cloudflare 限流，立即切换 SRV.US 隧道")
+
+	saved, ierr := m.st.EnsureSrvusIndex(cfg.ID)
+	if ierr != nil {
+		in.appendLog("SRV.US 序号分配失败: " + ierr.Error())
+		return prov, "", &rateLimitError{msg: limited.msg + "；自动切换 SRV.US 失败: " + ierr.Error()}
+	}
+	next := m.newSrvusProvider(saved, localAddr, in)
+	in.mu.Lock()
+	in.prov = next
+	in.mu.Unlock()
+
+	nextURL, serr := next.Start(ctx)
+	if serr != nil {
+		next.Stop()
+		in.appendLog("SRV.US 隧道启动失败: " + serr.Error())
+		return next, "", &rateLimitError{msg: limited.msg + "；自动切换 SRV.US 隧道失败: " + serr.Error()}
+	}
+	return next, nextURL, nil
 }
 
 // scheduleRetryIfLimited 仅在“因 Cloudflare 限流导致启动失败”时安排退避重试；
-// 配置错误、进程缺失等普通失败不重试，避免无意义地反复拉起。返回是否按限流处理。
+// 配置错误、连接失败等普通失败不重试，避免无意义地反复拉起。返回是否按限流处理。
 func (m *Manager) scheduleRetryIfLimited(id string, in *instance, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, ErrUpdating) {
 		return false
 	}
+	var limited *rateLimitError
+	if !errors.As(err, &limited) {
+		return false
+	}
+	// 用户已停止（状态被置为 stopped）时不再排队重试
 	in.mu.Lock()
-	// 用户停止时 wait() 会把状态置为 Stopped，此时不应再排队重试
-	limited := in.rateLimited && in.state == StateError
+	state := in.state
 	in.mu.Unlock()
-	if !limited {
+	if state != StateError {
 		return false
 	}
 	// 隧道已被删除则放弃重试
@@ -330,6 +328,30 @@ func (in *instance) clearRetry() bool {
 	return cancelled
 }
 
+// StartAsync 校验启动条件后在后台启动隧道并立即返回。
+// 启动期间的中间态与失败原因由轮询收敛，界面可立即响应停止操作。
+func (m *Manager) StartAsync(id string) error {
+	if _, ok := m.st.Get(id); !ok {
+		return store.ErrNotFound
+	}
+	if atomic.LoadInt32(&m.updating) == 1 {
+		return ErrUpdating
+	}
+	if atomic.LoadInt32(&m.resetSrv) == 1 {
+		return ErrSrvusResetting
+	}
+	in := m.getInstance(id)
+	in.mu.Lock()
+	state := in.state
+	pending := in.pending
+	in.mu.Unlock()
+	if pending || state == StateRunning || state == StateStarting || state == StatePaused {
+		return ErrAlreadyRunning
+	}
+	m.startAsync(id)
+	return nil
+}
+
 // startAsync 在后台重启隧道，调用方立即返回，状态由前端轮询收敛。
 // 后台任务运行期间对外统一呈现“启动中”，期间再次触发只会排队一次。
 func (m *Manager) startAsync(id string) {
@@ -347,7 +369,7 @@ func (m *Manager) startAsync(id string) {
 
 	go func() {
 		for {
-			m.stopProcess(id)
+			m.stopProcessWith(id, false)
 			startErr := m.Start(ctx, id)
 
 			in.mu.Lock()
@@ -391,7 +413,7 @@ func (in *instance) dropRunCtx() {
 	}
 }
 
-// Stop 停止隧道进程，同时取消可能在排队的后台启动任务
+// Stop 停止隧道进程/连接，同时取消可能在排队的后台启动任务
 func (m *Manager) Stop(id string) error {
 	in := m.getInstance(id)
 	in.mu.Lock()
@@ -405,49 +427,86 @@ func (m *Manager) Stop(id string) error {
 	return m.stopProcess(id)
 }
 
-// stopProcess 结束 cloudflared 子进程
+// stopProcess 结束隧道（cloudflared 子进程或 SSH 连接）
 func (m *Manager) stopProcess(id string) error {
+	return m.stopProcessWith(id, true)
+}
+
+// stopProcessWith 结束隧道；waitPending 为 true 时若后台启动尚未产出 provider，
+// 会等待启动协程响应取消后再返回（供用户停止/重置使用）；后台重启前清理旧进程时传 false。
+func (m *Manager) stopProcessWith(id string, waitPending bool) error {
 	if _, ok := m.st.Get(id); !ok {
 		return store.ErrNotFound
 	}
 	in := m.getInstance(id)
 
 	in.mu.Lock()
-	cmd := in.cmd
-	if cmd == nil || cmd.Process == nil {
+	prov := in.prov
+	if prov == nil && (!in.pending || !waitPending) {
 		in.state = StateStopped
 		in.url = ""
 		in.pid = 0
+		in.stopping = false
 		in.mu.Unlock()
 		return ErrNotRunning
 	}
 	in.stopping = true
-	proc := cmd.Process
 	in.mu.Unlock()
 
 	in.appendLog("停止隧道")
-	if err := terminate(proc); err != nil {
-		proc.Kill()
+	if prov == nil {
+		// 后台启动尚未产出 provider：上下文已取消，等待启动协程收尾
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			in.mu.Lock()
+			prov = in.prov
+			pending := in.pending
+			if prov == nil && !pending {
+				in.state = StateStopped
+				in.url = ""
+				in.pid = 0
+				in.lastError = ""
+				in.stopping = false
+				in.mu.Unlock()
+				return nil
+			}
+			in.mu.Unlock()
+			if prov != nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if prov == nil {
+			in.mu.Lock()
+			in.state = StateStopped
+			in.url = ""
+			in.pid = 0
+			in.lastError = ""
+			in.stopping = false
+			in.mu.Unlock()
+			return nil
+		}
 	}
+	prov.Stop()
 
-	// 等 m.wait 回收子进程并清空 in.cmd；超时则强杀。
-	// 不要在锁内空转，给 wait goroutine 让出调度机会。
+	// 等 provider 的 wait 回调清空 in.prov；超时则再次强制停止。
+	// 不要在锁内空转，给后台协程让出调度机会。
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		in.mu.Lock()
-		running := in.cmd != nil
+		running := in.prov != nil
 		in.mu.Unlock()
 		if !running {
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	proc.Kill()
-	// 强杀后再等一小段时间确保 wait 完成回收，避免 Windows 上进程对象泄漏
+	prov.Stop()
+	// 再等一小段时间确保资源回收，避免进程/连接对象泄漏
 	grace := time.Now().Add(2 * time.Second)
 	for time.Now().Before(grace) {
 		in.mu.Lock()
-		running := in.cmd != nil
+		running := in.prov != nil
 		in.mu.Unlock()
 		if !running {
 			break
@@ -529,17 +588,94 @@ func (m *Manager) StopAll() {
 	}
 }
 
-// wait 回收子进程并更新状态；exitCh 由调用方传入，避免读 in.exitCh 时与新一轮 Start 并发冲突
-func (m *Manager) wait(in *instance, cmd *exec.Cmd, exitCh chan struct{}) {
-	err := cmd.Wait()
+// ResetSrvusDomains 重置所有 SRV.US 隧道的公网域名：
+// 先生成并校验新密钥（失败时不触碰现有连接），再停止正在使用 SRV.US 的隧道
+// （含暂停、启动中及限流自动切换中的），原子替换共用的 SSH 密钥后重启已停止的隧道以获取新域名。
+// 未能停止的隧道不计入重启数量，通过 failed 返回。隧道配置与序号保留。
+func (m *Manager) ResetSrvusDomains() (restarted int, failed int, err error) {
+	if !atomic.CompareAndSwapInt32(&m.resetSrv, 0, 1) {
+		return 0, 0, ErrSrvusResetting
+	}
+
+	stage, err := srvusStageKey()
+	if err != nil {
+		atomic.StoreInt32(&m.resetSrv, 0)
+		return 0, 0, err
+	}
+
+	var ids []string
+	for _, cfg := range m.st.List() {
+		in := m.getInstance(cfg.ID)
+		state, _, _, _, _ := in.snapshot()
+		active := state == StateRunning || state == StatePaused || state == StateStarting
+		if !active {
+			continue
+		}
+		// 只处理正在实际使用 SRV.US 的隧道：SRV.US 类型、当前由 SRV.US 接入承载（含快捷隧道限流自动切换），
+		// 以及正启动中且已分配过序号的（可能即将切换到 SRV.US）
+		if cfg.IsSrvus() || in.usesSrvusProvider() || (state == StateStarting && cfg.SrvusIndex > 0) {
+			ids = append(ids, cfg.ID)
+		}
+	}
+
+	var stopped []string
+	for _, id := range ids {
+		if serr := m.stopForSrvusReset(id); serr != nil {
+			if errors.Is(serr, store.ErrNotFound) {
+				continue
+			}
+			failed++
+			m.getInstance(id).appendLog("重置 SRV.US 域名时隧道未能停止，未切换新域名: " + serr.Error())
+			continue
+		}
+		stopped = append(stopped, id)
+	}
+
+	if commitErr := srvusCommitKey(stage); commitErr != nil {
+		// 密钥替换失败时旧密钥仍在原位，先把已停止的隧道用原密钥恢复运行
+		atomic.StoreInt32(&m.resetSrv, 0)
+		for _, id := range stopped {
+			m.getInstance(id).appendLog("SRV.US 密钥替换失败，使用原密钥恢复隧道")
+			m.startAsync(id)
+		}
+		return 0, failed, fmt.Errorf("%w（已使用原密钥恢复 %d 条隧道）", commitErr, len(stopped))
+	}
+
+	atomic.StoreInt32(&m.resetSrv, 0)
+	for _, id := range stopped {
+		m.getInstance(id).appendLog("SRV.US 域名密钥已重置，正在重启以获取新域名")
+		m.startAsync(id)
+	}
+	return len(stopped), failed, nil
+}
+
+// stopForSrvusReset 停止隧道并确认其 provider 已释放，用于重置域名时区分真实停止与超时残留
+func (m *Manager) stopForSrvusReset(id string) error {
+	if err := m.Stop(id); err != nil && !errors.Is(err, ErrNotRunning) {
+		return err
+	}
+	in := m.getInstance(id)
+	in.mu.Lock()
+	stillRunning := in.prov != nil
+	in.mu.Unlock()
+	if stillRunning {
+		return errors.New("隧道停止超时")
+	}
+	return nil
+}
+
+// wait 等待 provider 结束并更新状态；exitCh 由调用方传入，避免读 in.exitCh 时与新一轮 Start 并发冲突
+func (m *Manager) wait(in *instance, prov provider, exitCh chan struct{}) {
+	<-prov.Done()
+	err := prov.Err()
 
 	in.mu.Lock()
-	// 若 in.cmd 已被新一轮 Start 替换，说明这是旧进程的回收回调，不要覆盖新状态
-	if in.cmd != cmd {
+	// 若 in.prov 已被新一轮 Start 替换，说明这是旧 provider 的回收回调，不要覆盖新状态
+	if in.prov != prov {
 		in.mu.Unlock()
 		return
 	}
-	in.cmd = nil
+	in.prov = nil
 	in.pid = 0
 	in.url = ""
 	proxy := in.proxy
@@ -550,19 +686,14 @@ func (m *Manager) wait(in *instance, cmd *exec.Cmd, exitCh chan struct{}) {
 		in.lastError = ""
 	} else if err != nil {
 		in.state = StateError
-		if in.failReason != "" {
-			// 已从输出识别出具体原因（如限流），直接展示友好文案
-			in.lastError = in.failReason
-		} else {
-			in.lastError = "cloudflared 异常退出: " + err.Error()
-		}
+		in.lastError = err.Error()
 	} else {
 		in.state = StateStopped
 	}
 	msg := in.lastError
 	in.mu.Unlock()
 
-	// 通知 Start() 的 select：进程已退出，不要傻等超时
+	// 通知 Start() 的 select：隧道已结束，不要傻等超时
 	if exitCh != nil {
 		close(exitCh)
 	}
@@ -574,7 +705,7 @@ func (m *Manager) wait(in *instance, cmd *exec.Cmd, exitCh chan struct{}) {
 	if msg != "" {
 		in.appendLog(msg)
 	} else {
-		in.appendLog("cloudflared 已退出")
+		in.appendLog("隧道已停止")
 	}
 }
 
@@ -583,148 +714,9 @@ func (m *Manager) markError(in *instance, err error) {
 	in.mu.Lock()
 	in.state = StateError
 	in.lastError = err.Error()
-	in.cmd = nil
+	in.prov = nil
 	in.pid = 0
 	in.url = ""
 	in.mu.Unlock()
 	in.appendLog("错误: " + err.Error())
-}
-
-// scanOutput 逐行读取 cloudflared 输出，记录日志并提取隧道就绪信号。
-// 快捷隧道就绪信号为临时域名；命名隧道无域名输出，就绪信号为空串（以连接注册成功为准）。
-func scanOutput(r io.Reader, in *instance, readyCh chan<- string, named bool) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		in.appendLog(line)
-		if reason := classifyFailure(line); reason != "" {
-			in.mu.Lock()
-			in.failReason = reason
-			// 标记为限流失败，启动结束后据此决定是否退避重试
-			in.rateLimited = true
-			in.mu.Unlock()
-		}
-		if url := quickTunnelURL(line); url != "" {
-			select {
-			case readyCh <- url:
-			default:
-			}
-		} else if named {
-			if host := parseHostname(line); host != "" {
-				// 云端下发配置里带公网主机名，据此自动获知命名隧道的访问地址
-				u := "https://" + host
-				in.mu.Lock()
-				logURL := false
-				if in.state == StateStarting || in.state == StateRunning {
-					if in.url != u {
-						in.url = u
-						// 启动阶段由 Start 统一打印地址，避免重复
-						logURL = in.state == StateRunning
-					}
-				}
-				in.mu.Unlock()
-				if logURL {
-					in.appendLog("隧道地址: " + u)
-				}
-				select {
-				case readyCh <- u:
-				default:
-				}
-			} else if registeredPattern.MatchString(line) {
-				select {
-				case readyCh <- "":
-				default:
-				}
-			}
-		}
-	}
-	// 新增：检查Scanner读取错误，消除scannererr警告
-	if err := sc.Err(); err != nil {
-		in.appendLog(fmt.Sprintf("scan output error: %v", err))
-	}
-}
-
-// ingressConfig 云端下发的 ingress 配置（只关心公网主机名）
-type ingressConfig struct {
-	Ingress []struct {
-		Hostname string `json:"hostname"`
-	} `json:"ingress"`
-}
-
-// parseHostname 从“Updated to new configuration”日志行中提取第一个公网主机名；无法解析返回空串。
-// 日志里的 config 是转义后的 JSON 字符串（形如 config="{\"ingress\":[...]}"），需先反转义再解析。
-func parseHostname(line string) string {
-	m := configPattern.FindStringSubmatch(line)
-	if m == nil {
-		return ""
-	}
-	raw, err := strconv.Unquote(`"` + m[1] + `"`)
-	if err != nil {
-		return ""
-	}
-	var cfg ingressConfig
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		return ""
-	}
-	for _, rule := range cfg.Ingress {
-		if rule.Hostname != "" {
-			return rule.Hostname
-		}
-	}
-	return ""
-}
-
-// reservedQuickHosts trycloudflare.com 下的固定域名（API/官网等），不是 cloudflared 分配的临时子域
-var reservedQuickHosts = map[string]bool{
-	"api": true, "www": true, "login": true, "dash": true, "account": true,
-	"update": true, "cdn": true, "static": true, "docs": true, "support": true,
-	"status": true, "blog": true, "help": true, "developers": true,
-}
-
-// errorLinePattern 匹配 cloudflared 错误日志：级别标记、失败文案或 HTTP 报错
-var errorLinePattern = regexp.MustCompile(`(?i)\b(ERR|ERRO|ERROR|FATAL|FAILED)\b|http status \d{3}`)
-
-// isErrorOutput 判断该行是否为错误输出。
-// 错误行里的地址（如请求失败的 API 端点）不是隧道地址，不能据此判定隧道就绪。
-func isErrorOutput(line string) bool {
-	return classifyFailure(line) != "" || errorLinePattern.MatchString(line)
-}
-
-// quickTunnelURL 从输出行中提取临时隧道地址；错误行或非随机子域返回空串。
-// 必须排除错误输出：限流报错形如 Post "https://api.trycloudflare.com/tunnel": HTTP status 429 …
-func quickTunnelURL(line string) string {
-	if isErrorOutput(line) {
-		return ""
-	}
-	m := urlPattern.FindStringSubmatch(line)
-	if m == nil || !isQuickTunnelLabel(m[1]) {
-		return ""
-	}
-	return "https://" + m[1] + ".trycloudflare.com"
-}
-
-// isQuickTunnelLabel 判断子域标签是否为 cloudflared 随机分配的隧道名：
-// 随机名由多个单词用连字符拼接且较长，固定域名（api、www、update 等）较短且不含连字符
-func isQuickTunnelLabel(label string) bool {
-	if label == "" || reservedQuickHosts[label] {
-		return false
-	}
-	return strings.Contains(label, "-") || len(label) >= 8
-}
-
-// classifyFailure 从 cloudflared 输出中识别明确的失败原因，返回友好提示；无法识别返回空串
-func classifyFailure(line string) string {
-	lower := strings.ToLower(line)
-	// 429 + 1015：trycloudflare 快速隧道限流
-	if strings.Contains(line, "429") && strings.Contains(line, "1015") {
-		return "因短时间建立隧道过多，已被 Cloudflare 限流（429），请稍后再试"
-	}
-	if strings.Contains(lower, "provisioning failed") && strings.Contains(line, "429") {
-		return "因短时间建立隧道过多，已被 Cloudflare 限流（429），请稍后再试"
-	}
-	return ""
 }

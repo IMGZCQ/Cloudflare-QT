@@ -20,6 +20,21 @@ const formOpen = ref(false)
 const editing = ref<TunnelItem | null>(null)
 const logId = ref('')
 const aboutOpen = ref(false)
+const resetOpen = ref(false)
+const resetting = ref(false)
+
+// 顶栏副标题：先显示默认文案，后端拉取公告成功后替换
+const DEFAULT_SUBTITLE = '快速把本地服务暴露到公网，小白的福音，开发者的调试利器'
+const subtitle = ref(DEFAULT_SUBTITLE)
+async function loadAnnouncement() {
+  try {
+    const res = await api.announcement()
+    const text = res.text?.trim()
+    if (text) subtitle.value = text
+  } catch {
+    // 拉取失败或超时保持默认文案
+  }
+}
 
 // 内核更新弹窗状态
 const updateOpen = ref(false)
@@ -207,6 +222,15 @@ const logItem = computed<TunnelItem | null>(
 // 内核更新中：禁用所有隧道操作，避免启动旧内核占用文件导致更新失败
 const updating = computed(() => !!busy.value['binary'])
 
+// 内核版本号：后端给出的是 `cloudflared --version` 原始输出
+// （形如 "cloudflared version 2026.12.1 (built 2026-12-16-19:39 UTC)"），
+// 仅用于顶栏展示，这里只取其中的数字版本号
+const binaryVersion = computed(() => {
+  const raw = binary.value?.version?.trim() ?? ''
+  const matched = raw.match(/version\s+(\S+)/)
+  return matched ? matched[1] : ''
+})
+
 // 卡片模式下 LogPanel 头部被 ModalShell 隐藏，通过 ref 拿它的创建于/复制状态放到弹窗头部
 type LogPanelExpose = {
   copied: boolean
@@ -257,8 +281,44 @@ async function confirmUpdate() {
   })
 }
 
+// 确认重置 SRV.US 域名：后端轮换 SSH 密钥并重启正在使用 SRV.US 的隧道
+function cancelResetDomains() {
+  if (!resetting.value) resetOpen.value = false
+}
+
+async function confirmResetDomains() {
+  if (resetting.value) return
+  resetting.value = true
+  try {
+    const res = await api.resetSrvusDomains()
+    resetOpen.value = false
+    if (res.failed > 0) {
+      notify(
+        `已重置 SRV.US 密钥，${res.restarted} 条隧道正在重启；${res.failed} 条隧道停止失败仍使用旧域名，请手动停止后重试`,
+        'err',
+        8000,
+      )
+    } else {
+      notify(
+        res.restarted > 0
+          ? `已重置 SRV.US 密钥，${res.restarted} 条隧道正在重启并获取新域名`
+          : '已重置 SRV.US 密钥，后续启动的隧道将使用新域名',
+        'ok',
+        8000,
+      )
+    }
+    await refresh()
+  } catch (e) {
+    resetOpen.value = false
+    notify((e as Error).message, 'err')
+  } finally {
+    resetting.value = false
+  }
+}
+
 onMounted(() => {
   refresh()
+  loadAnnouncement()
   startPolling()
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
@@ -277,7 +337,7 @@ onUnmounted(() => {
           Cloudflare快捷隧道
           <span v-if="appVersion" class="ver">v{{ appVersion }}</span>
         </h1>
-        <p class="sub">快速把本地服务暴露到公网，小白的福音，开发者的调试利器</p>
+        <p class="sub" :title="subtitle">{{ subtitle }}</p>
       </div>
       <div class="ops">
         <button
@@ -313,7 +373,7 @@ onUnmounted(() => {
             :disabled="busy['binary'] || updateChecking"
             @click="openUpdate"
           >更新内核</button>
-          cloudflared 就绪<template v-if="binary.version"> · {{ binary.version }}</template>
+          cloudflared 就绪<template v-if="binaryVersion"> · version {{ binaryVersion }}</template> （快捷隧道疑似政策收紧，若多次失败建议使用命名隧道）
         </span>
         <span v-else-if="binary.downloading">
           {{ binary.message || '正在下载 Cloudflared' }} · {{ binary.progress }}%
@@ -330,6 +390,7 @@ onUnmounted(() => {
       :editing="null"
       @submit="submitForm"
       @cancel="closeForm"
+      @request-reset="resetOpen = true"
     />
 
     <div v-if="!items.length && !formOpen" class="empty">还没有隧道，点击“新增隧道”创建。</div>
@@ -342,6 +403,7 @@ onUnmounted(() => {
           :editing="editing"
           @submit="submitForm"
           @cancel="closeForm"
+          @request-reset="resetOpen = true"
         />
         <TunnelRow
           v-else
@@ -391,7 +453,12 @@ onUnmounted(() => {
     </div>
 
     <ModalShell v-if="viewMode !== 'list' && editing" :title="'编辑隧道'" @close="closeForm">
-      <TunnelForm :editing="editing" @submit="submitForm" @cancel="closeForm" />
+      <TunnelForm
+        :editing="editing"
+        @submit="submitForm"
+        @cancel="closeForm"
+        @request-reset="resetOpen = true"
+      />
     </ModalShell>
     <ModalShell
       v-if="viewMode !== 'list' && logId"
@@ -417,6 +484,23 @@ onUnmounted(() => {
     </ModalShell>
 
     <AboutDialog v-if="aboutOpen" @close="aboutOpen = false" />
+
+    <!-- SRV.US 域名重置确认弹窗 -->
+    <ModalShell v-if="resetOpen" title="重置 SRV.US 域名" @close="cancelResetDomains">
+      <div class="update-dialog">
+        <div class="reset-desc">
+          <p>通过重新生成SRV.US隧道共用的 SSH 密钥，重置现在的SRV.US快捷隧道</p>
+          <p>正在运行或暂停的SRV.US隧道会自动重启并获取新域名，隧道配置与序号会保留。</p>
+          <p>所有SRV.US的旧域名将立即失效且无法恢复，请及时更新已分享的链接。</p>
+        </div>
+        <div class="update-actions">
+          <button :disabled="resetting" @click="cancelResetDomains">取消</button>
+          <button class="confirm-danger" :disabled="resetting" @click="confirmResetDomains">
+            {{ resetting ? '重置中…' : '确定重置' }}
+          </button>
+        </div>
+      </div>
+    </ModalShell>
 
     <!-- 内核更新确认弹窗 -->
     <ModalShell v-if="updateOpen" title="更新 Cloudflared 内核" @close="updateOpen = false">
@@ -561,6 +645,24 @@ h1 {
   margin-right: 8px;
   font-size: 12px;
   vertical-align: middle;
+}
+
+/* 重置 SRV.US 域名确认弹窗说明 */
+.reset-desc {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.reset-desc p {
+  margin: 0;
+  line-height: 1.6;
 }
 
 /* 内核更新确认弹窗 */

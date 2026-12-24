@@ -92,6 +92,9 @@ func DataDir() string {
 // StoreFile 隧道配置持久化文件
 func StoreFile() string { return filepath.Join(DataDir(), "tunnels.json") }
 
+// SSHDir 存放 SRV.US 隧道使用的 SSH 密钥与 known_hosts，首次使用时创建
+func SSHDir() string { return filepath.Join(DataDir(), "ssh") }
+
 // CloudflaredPath 项目内 cloudflared 可执行文件路径
 func CloudflaredPath() string {
 	name := "cloudflared"

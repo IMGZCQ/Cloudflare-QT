@@ -22,21 +22,26 @@ import (
 const (
 	TypeQuick = "quick" // 快捷隧道（临时隧道，cloudflared --url，随机 trycloudflare 域名）
 	TypeNamed = "named" // 命名隧道（Token 模式，ingress 由 Cloudflare 后台下发）
+	TypeSrvus = "srvus" // SRV.US 隧道（SSH 远程转发，域名由 SSH 密钥与序号派生）
 )
+
+// maxSrvusIndex SRV.US 隧道序号上限（对应 ssh -R 的端口位）
+const maxSrvusIndex = 65535
 
 // Tunnel 一条隧道配置（临时隧道的公网地址每次启动都会变化，因此不持久化）
 type Tunnel struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
-	Type          string `json:"type"`   // quick | named
+	Type          string `json:"type"`   // quick | named | srvus
 	Token         string `json:"token"`  // 命名隧道 Token（仅 named 使用）
 	Scheme        string `json:"scheme"` // http | https
 	Host          string `json:"host"`   // 本地地址，如 127.0.0.1
 	Port          int    `json:"port"`
-	Path          string `json:"path"`          // 可选路径前缀，如 /123/456/
+	Path          string `json:"path"`          // 可选路径前缀，如 /123/456/（SRV.US 隧道不支持）
 	EdgeIPVersion string `json:"edgeIpVersion"` // auto | 4 | 6，对应 cloudflared --edge-ip-version
 	AutoStart     bool   `json:"autoStart"`
-	Paused        bool   `json:"paused"` // 暂停偏好，重启后恢复暂停状态
+	Paused        bool   `json:"paused"`     // 暂停偏好，重启后恢复暂停状态
+	SrvusIndex    int    `json:"srvusIndex"` // SRV.US 隧道序号，与 SSH 密钥共同决定公网域名，创建后不再变化
 	CreatedAt     int64  `json:"createdAt"`
 }
 
@@ -45,7 +50,22 @@ func (t Tunnel) IsNamed() bool {
 	return t.Type == TypeNamed
 }
 
-// Target 拼出 cloudflared --url 需要的本地地址（仅快捷隧道有效）
+// IsSrvus 是否为 SRV.US 隧道（SSH 远程转发）
+func (t Tunnel) IsSrvus() bool {
+	return t.Type == TypeSrvus
+}
+
+// IsQuick 是否为快捷隧道（cloudflared 临时隧道）
+func (t Tunnel) IsQuick() bool {
+	return t.Type == TypeQuick
+}
+
+// CanPause 是否支持暂停：命名隧道的 ingress 由云端下发，本地无法插入代理层
+func (t Tunnel) CanPause() bool {
+	return !t.IsNamed()
+}
+
+// Target 拼出本地目标地址（快捷隧道与 SRV.US 隧道使用）
 func (t Tunnel) Target() string {
 	return fmt.Sprintf("%s://%s:%d%s", t.Scheme, t.Host, t.Port, t.Path)
 }
@@ -89,8 +109,8 @@ func (t *Tunnel) Normalize() error {
 	if t.Type == "" {
 		t.Type = TypeQuick
 	}
-	if t.Type != TypeQuick && t.Type != TypeNamed {
-		return errors.New("隧道类型只支持快捷隧道或命名隧道")
+	if t.Type != TypeQuick && t.Type != TypeNamed && t.Type != TypeSrvus {
+		return errors.New("隧道类型只支持快捷隧道、命名隧道或 SRV.US 隧道")
 	}
 	if t.EdgeIPVersion == "" {
 		t.EdgeIPVersion = "4"
@@ -106,14 +126,18 @@ func (t *Tunnel) Normalize() error {
 		if t.Token == "" {
 			return errors.New("请输入命名隧道 Token")
 		}
+		t.SrvusIndex = 0
 		if t.Name == "" {
 			t.Name = "命名隧道"
 		}
 		return nil
 	}
 
-	// 快捷隧道不使用 Token
+	// 快捷隧道与 SRV.US 隧道都不使用 Token
 	t.Token = ""
+	if t.SrvusIndex < 0 || t.SrvusIndex > maxSrvusIndex {
+		return errors.New("SRV.US 隧道序号需在 1-65535 之间")
+	}
 	if t.Scheme == "" {
 		t.Scheme = "http"
 	}
@@ -126,7 +150,10 @@ func (t *Tunnel) Normalize() error {
 	if strings.ContainsAny(t.Host, " /\\?#") {
 		return errors.New("本地地址格式不合法")
 	}
-	if t.Path != "" {
+	if t.Type == TypeSrvus {
+		// SRV.US 隧道公网地址由密钥与序号固定，不支持路径前缀
+		t.Path = ""
+	} else if t.Path != "" {
 		if !strings.HasPrefix(t.Path, "/") {
 			t.Path = "/" + t.Path
 		}
@@ -261,10 +288,21 @@ func (s *Store) Add(t Tunnel) (Tunnel, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// SRV.US 隧道必须持有唯一序号，域名由“SSH 密钥 + 序号”派生
+	if t.IsSrvus() && t.SrvusIndex == 0 {
+		idx, err := s.nextSrvusIndexLocked()
+		if err != nil {
+			return Tunnel{}, err
+		}
+		t.SrvusIndex = idx
+	}
 	t.ID = newID()
 	t.CreatedAt = time.Now().Unix()
-	s.data.Tunnels = append(s.data.Tunnels, t)
+	oldTunnels := s.data.Tunnels
+	s.data.Tunnels = append(oldTunnels, t)
 	if err := s.flush(); err != nil {
+		// 落盘失败时回滚内存变更，保持与磁盘一致
+		s.data.Tunnels = oldTunnels
 		return Tunnel{}, err
 	}
 	return t, nil
@@ -288,10 +326,55 @@ func (s *Store) Update(id string, t Tunnel) (Tunnel, error) {
 	if idx < 0 {
 		return Tunnel{}, ErrNotFound
 	}
+	// 从快捷隧道切换为 SRV.US 隧道时补分配序号（已有序号保持不变，域名才会固定）
+	if t.IsSrvus() && t.SrvusIndex == 0 {
+		next, err := s.nextSrvusIndexLocked()
+		if err != nil {
+			return Tunnel{}, err
+		}
+		t.SrvusIndex = next
+	}
 	t.ID = id
 	t.CreatedAt = s.data.Tunnels[idx].CreatedAt
+	oldTunnel := s.data.Tunnels[idx]
 	s.data.Tunnels[idx] = t
 	if err := s.flush(); err != nil {
+		// 落盘失败时回滚内存变更，保持与磁盘一致
+		s.data.Tunnels[idx] = oldTunnel
+		return Tunnel{}, err
+	}
+	return t, nil
+}
+
+// EnsureSrvusIndex 确保隧道持有持久化的 SRV.US 序号并返回最新配置。
+// 快捷隧道被限流自动切换到 SRV.US 时调用：隧道类型仍保持快速隧道，但序号要立即落库，
+// 这样重启或再次切换后公网域名保持不变。
+func (s *Store) EnsureSrvusIndex(id string) (Tunnel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx := -1
+	for i, exist := range s.data.Tunnels {
+		if exist.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Tunnel{}, ErrNotFound
+	}
+	t := s.data.Tunnels[idx]
+	if t.SrvusIndex > 0 {
+		return t, nil
+	}
+	next, err := s.nextSrvusIndexLocked()
+	if err != nil {
+		return Tunnel{}, err
+	}
+	t.SrvusIndex = next
+	s.data.Tunnels[idx] = t
+	if err := s.flush(); err != nil {
+		s.data.Tunnels[idx].SrvusIndex = 0
 		return Tunnel{}, err
 	}
 	return t, nil
@@ -312,6 +395,23 @@ func (s *Store) Delete(id string) error {
 
 // ErrNotFound 隧道不存在
 var ErrNotFound = errors.New("隧道不存在")
+
+// nextSrvusIndexLocked 分配未被占用的最小序号，调用前需持有 s.mu。
+// 已切换为其它类型的隧道仍保留原序号，避免复用后公网域名与旧隧道冲突。
+func (s *Store) nextSrvusIndexLocked() (int, error) {
+	used := make(map[int]bool, len(s.data.Tunnels))
+	for _, t := range s.data.Tunnels {
+		if t.SrvusIndex > 0 {
+			used[t.SrvusIndex] = true
+		}
+	}
+	for i := 1; i <= maxSrvusIndex; i++ {
+		if !used[i] {
+			return i, nil
+		}
+	}
+	return 0, errors.New("SRV.US 隧道数量已达上限")
+}
 
 // flush 先写临时文件再原子重命名，避免写入中断导致配置损坏
 func (s *Store) flush() error {

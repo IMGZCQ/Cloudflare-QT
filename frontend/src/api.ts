@@ -1,7 +1,7 @@
 export type TunnelState = 'stopped' | 'starting' | 'running' | 'paused' | 'error'
 
-// 隧道类型：quick 快捷隧道（临时隧道，随机域名）；named 命名隧道（Token 模式）
-export type TunnelType = 'quick' | 'named'
+// 隧道类型：quick 快捷隧道（随机域名）；named 命名隧道（Token 模式）；srvus SRV.US 隧道（SSH 远程转发，域名固定）
+export type TunnelType = 'quick' | 'named' | 'srvus'
 
 export interface TunnelItem {
   id: string
@@ -15,6 +15,8 @@ export interface TunnelItem {
   edgeIpVersion: string
   autoStart: boolean
   paused: boolean
+  // SRV.US 隧道序号：与 SSH 密钥共同决定公网域名，创建后不再变化
+  srvusIndex: number
   createdAt: number
   state: TunnelState
   url: string
@@ -132,4 +134,11 @@ export const api = {
 
   updateBinary: () =>
     request<{ updated: boolean; binary: BinaryStatus }>('/api/binary/update', { method: 'POST' }),
+
+  // 重置所有 SRV.US 隧道域名：轮换 SSH 密钥并重启相关隧道；restarted 为已重启数，failed 为停止失败未切换的隧道数
+  resetSrvusDomains: () =>
+    request<{ ok: boolean; restarted: number; failed: number }>('/api/srvus/reset', { method: 'POST' }),
+
+  // 顶栏副标题公告：后端代为拉取公告地址，失败时抛出异常由前端保留默认文案
+  announcement: () => request<{ text: string }>('/api/announcement'),
 }

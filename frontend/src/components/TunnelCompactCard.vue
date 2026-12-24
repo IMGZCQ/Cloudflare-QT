@@ -16,6 +16,7 @@ const emit = defineEmits<{
 }>()
 
 const isNamed = computed(() => props.item.type === 'named')
+const isSrvus = computed(() => props.item.type === 'srvus')
 
 const running = computed(
   () =>
@@ -77,7 +78,7 @@ function onCardClick() {
         v-if="item.state === 'stopped' || item.state === 'error'"
         class="primary"
         :disabled="busy"
-        :title="isNamed ? '启动命名隧道' : '启动隧道（会分配新的公网地址）'"
+        :title="isNamed ? '启动命名隧道' : isSrvus ? '启动 SRV.US隧道（公网地址保持不变）' : '启动隧道（会分配新的公网地址）'"
         aria-label="启动"
         @click.stop="emit('start')"
       ><Icon name="play" /></button>
@@ -101,7 +102,7 @@ function onCardClick() {
       <button
         v-if="running"
         :disabled="busy"
-        :title="isNamed ? '停止命名隧道' : '停止后公网地址失效，再次启动会分配新的公网地址'"
+        :title="isNamed ? '停止命名隧道' : isSrvus ? '停止后隧道下线，再次启动公网地址保持不变' : '停止后公网地址失效，再次启动会分配新的公网地址'"
         aria-label="停止"
         @click.stop="confirming = 'stop'"
       ><Icon name="stop" /></button>

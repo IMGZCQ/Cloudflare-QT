@@ -54,6 +54,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/binary/latest", s.handleBinaryLatest)
 	s.mux.HandleFunc("POST /api/binary/download", s.handleBinaryDownload)
 	s.mux.HandleFunc("POST /api/binary/update", s.handleBinaryUpdate)
+	s.mux.HandleFunc("POST /api/srvus/reset", s.handleSrvusReset)
+	s.mux.HandleFunc("GET /api/announcement", s.handleAnnouncement)
 }
 
 // ServeHTTP 处理统一网关前缀后分发请求
@@ -114,10 +116,13 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		// 快捷隧道与 SRV.US 隧道都通过 target 填写本地地址，类型必须保留
+		parsed.Type = cfg.Type
 		parsed.Name = cfg.Name
 		parsed.AutoStart = cfg.AutoStart
 		parsed.EdgeIPVersion = cfg.EdgeIPVersion
-		// 新建时 Paused 默认为 false，不接收前端提交
+		// 序号由后端分配，忽略客户端提交值；新建时 Paused 默认为 false
+		parsed.SrvusIndex = 0
 		cfg = parsed
 	} else {
 		// 新建时强制 Paused=false，避免继承无关值
@@ -147,12 +152,14 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		// 快捷隧道与 SRV.US 隧道都通过 target 填写本地地址，类型必须保留
+		parsed.Type = cfg.Type
 		parsed.Name = cfg.Name
 		parsed.AutoStart = cfg.AutoStart
 		parsed.EdgeIPVersion = cfg.EdgeIPVersion
 		cfg = parsed
 	}
-	// Paused 由 Manager.Update 从旧值继承，这里不接收前端提交，避免被误覆盖
+	// Paused 与 SrvusIndex 由 Manager.Update 从旧值继承，这里不接收前端提交，避免被误覆盖
 	item, err := s.mgr.Update(r.PathValue("id"), cfg)
 	if err != nil {
 		writeError(w, statusOf(err), err)
@@ -171,7 +178,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.mgr.Start(r.Context(), id); err != nil {
+	if err := s.mgr.StartAsync(id); err != nil {
 		writeError(w, statusOf(err), err)
 		return
 	}
@@ -279,11 +286,20 @@ func (s *Server) handleBinaryUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "binary": s.mgr.BinaryStatus()})
 }
 
+func (s *Server) handleSrvusReset(w http.ResponseWriter, r *http.Request) {
+	restarted, failed, err := s.mgr.ResetSrvusDomains()
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": restarted, "failed": failed})
+}
+
 func statusOf(err error) int {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, tunnel.ErrAlreadyRunning), errors.Is(err, tunnel.ErrNotRunning), errors.Is(err, tunnel.ErrNotPaused), errors.Is(err, tunnel.ErrNotPausable), errors.Is(err, tunnel.ErrUpdating):
+	case errors.Is(err, tunnel.ErrAlreadyRunning), errors.Is(err, tunnel.ErrNotRunning), errors.Is(err, tunnel.ErrNotPaused), errors.Is(err, tunnel.ErrNotPausable), errors.Is(err, tunnel.ErrUpdating), errors.Is(err, tunnel.ErrSrvusResetting):
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError

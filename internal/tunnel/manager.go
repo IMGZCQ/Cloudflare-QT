@@ -3,8 +3,6 @@ package tunnel
 import (
 	"context"
 	"errors"
-	"os/exec"
-	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,9 +26,6 @@ const (
 // maxLogLines 每条隧道保留的最大日志行数
 const maxLogLines = 200
 
-// urlPattern 匹配 cloudflared 输出里的临时隧道地址，捕获子域标签（如 xxx-yyy）
-var urlPattern = regexp.MustCompile(`https://([a-z0-9][a-z0-9-]*)\.trycloudflare\.com`)
-
 // Item 前端展示用的隧道视图（配置 + 运行态）
 type Item struct {
 	store.Tunnel
@@ -47,28 +42,34 @@ type Item struct {
 
 // instance 单条隧道的运行态
 type instance struct {
-	mu          sync.Mutex
-	state       State
-	url         string
-	pid         int
-	startedAt   int64
-	lastError   string
-	logs        *logbuf.RingWriter
-	cmd         *exec.Cmd
-	proxy       *localProxy
-	stopping    bool
-	failReason  string             // 已从 cloudflared 输出识别出的具体失败原因（如限流）
-	rateLimited bool               // 本轮启动因 Cloudflare 限流失败，需退避重试
-	queued      bool               // 已排入自动启动队列，尚未轮到
-	pending     bool               // 后台启动任务进行中
-	requeue     bool               // 后台启动期间配置又变了，需再跑一轮
-	cancel      context.CancelFunc // 取消后台启动任务
-	exitCh      chan struct{}      // wait() 通知 Start() 进程已退出；每轮 Start 重建
+	mu        sync.Mutex
+	state     State
+	url       string
+	pid       int
+	startedAt int64
+	lastError string
+	logs      *logbuf.RingWriter
+	prov      provider // 当前隧道接入方式（cloudflared 子进程或 srv.us SSH 连接）
+	proxy     *localProxy
+	stopping  bool
+	queued    bool               // 已排入自动启动队列，尚未轮到
+	pending   bool               // 后台启动任务进行中
+	requeue   bool               // 后台启动期间配置又变了，需再跑一轮
+	cancel    context.CancelFunc // 取消后台启动任务
+	exitCh    chan struct{}      // wait() 通知 Start() 进程已退出；每轮 Start 重建
 
 	retryAttempt int                // 已安排的限流退避重试次数
 	nextRetryAt  int64              // 下次自动重试的时间（Unix 秒），0 表示无
 	retryCancel  context.CancelFunc // 取消排队中的重试
 	retrySeq     int                // 重试定时器代号，用于识别已失效的定时器
+}
+
+// usesSrvusProvider 当前是否由 SRV.US 接入承载（用于重置域名时识别限流自动切换的快捷隧道）
+func (in *instance) usesSrvusProvider() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	_, ok := in.prov.(*srvusProvider)
+	return ok
 }
 
 // appendLog 追加一行日志；时间前缀在写入前拼好，环形缓冲内只存纯文本。
@@ -96,6 +97,7 @@ type Manager struct {
 	mu       sync.Mutex
 	inst     map[string]*instance
 	updating int32 // atomic bool，内核更新期间为 1，阻止新的 Start 调用
+	resetSrv int32 // atomic bool，SRV.US 域名重置（轮换 SSH 密钥）期间为 1，阻止新的 Start 调用
 }
 
 // NewManager 创建管理器
@@ -114,9 +116,12 @@ func NewManager(st *store.Store) *Manager {
 	return m
 }
 
-// retryErrorTunnels 下载完成后，自动重试所有 error 状态的隧道
+// retryErrorTunnels 下载完成后，自动重试所有 error 状态的隧道（SRV.US 隧道不依赖 cloudflared，不参与）
 func (m *Manager) retryErrorTunnels() {
 	for _, cfg := range m.st.List() {
+		if cfg.IsSrvus() {
+			continue
+		}
 		in := m.getInstance(cfg.ID)
 		in.mu.Lock()
 		shouldRetry := in.state == StateError
@@ -162,16 +167,23 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 		return false, errors.New("内核更新已在进行中")
 	}
 
-	// 记录更新前正在运行的隧道，更新后自动恢复（不限于 autoStart）
+	// 记录更新前正在运行的 cloudflared 隧道，更新后自动恢复（不限于 autoStart）。
+	// SRV.US 隧道不依赖 cloudflared，更新内核时不停止也不重启。
 	running := make(map[string]bool)
 	for _, item := range m.List() {
+		if item.IsSrvus() {
+			continue
+		}
 		if item.State == StateRunning || item.State == StateStarting || item.State == StatePaused {
 			running[item.ID] = true
 		}
 	}
 
-	// 停止全部隧道，释放对 cloudflared 可执行文件的占用（Windows 下无法覆盖正在运行的文件）
+	// 停止 cloudflared 隧道，释放对可执行文件的占用（Windows 下无法覆盖正在运行的文件）
 	for _, cfg := range m.st.List() {
+		if cfg.IsSrvus() {
+			continue
+		}
 		m.Stop(cfg.ID)
 	}
 
@@ -181,7 +193,7 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 
 	// 无论替换成功与否都重启更新前正在运行的隧道（替换失败时旧内核仍在原位，可正常拉起）
 	for _, cfg := range m.st.List() {
-		if !running[cfg.ID] {
+		if cfg.IsSrvus() || !running[cfg.ID] {
 			continue
 		}
 		if err := m.Start(ctx, cfg.ID); err != nil {
@@ -192,6 +204,50 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 		return false, installErr
 	}
 	return true, nil
+}
+
+// newProvider 按隧道类型选择接入方式
+func (m *Manager) newProvider(cfg store.Tunnel, localAddr string, in *instance) provider {
+	if cfg.IsSrvus() {
+		return m.newSrvusProvider(cfg, localAddr, in)
+	}
+	var prov provider
+	prov = newCloudflaredProvider(providerDeps{
+		cfg:       cfg,
+		localAddr: localAddr,
+		logf:      in.appendLog,
+		setURL:    func(u string) { m.setInstanceURL(in, prov, u) },
+	})
+	return prov
+}
+
+// newSrvusProvider 构造 SRV.US（内置 SSH 远程转发）接入，供显式 SRV.US 隧道与限流自动切换共用
+func (m *Manager) newSrvusProvider(cfg store.Tunnel, localAddr string, in *instance) provider {
+	var prov provider
+	prov = newSrvusProvider(providerDeps{
+		cfg:       cfg,
+		localAddr: localAddr,
+		logf:      in.appendLog,
+		setURL:    func(u string) { m.setInstanceURL(in, prov, u) },
+	})
+	return prov
+}
+
+// setInstanceURL 运行中更新公网地址（命名隧道云端下发 / SRV.US 重连后回填）。
+// 仅当 prov 仍是该隧道当前 provider 时生效，避免旧 provider 的延迟回调污染新一轮运行态。
+func (m *Manager) setInstanceURL(in *instance, prov provider, u string) {
+	in.mu.Lock()
+	if in.prov != prov {
+		in.mu.Unlock()
+		return
+	}
+	changed := in.url != u && (in.state == StateStarting || in.state == StateRunning)
+	in.url = u
+	running := in.state == StateRunning
+	in.mu.Unlock()
+	if changed && running {
+		in.appendLog("隧道地址: " + u)
+	}
 }
 
 // getInstance 获取（或创建）运行态记录
@@ -269,16 +325,20 @@ func (m *Manager) Update(id string, cfg store.Tunnel) (Item, error) {
 	}
 	// 继承持久化的暂停偏好，防止编辑其他字段时被覆盖
 	cfg.Paused = old.Paused
-	// 隧道类型创建后不可变更，始终沿用旧值
-	cfg.Type = old.Type
+	// 序号与公网域名绑定，编辑时永不改变
+	cfg.SrvusIndex = old.SrvusIndex
+	// 命名隧道与自身连接方式强绑定，禁止互转；快捷隧道与 SRV.US 隧道允许互转
+	if old.IsNamed() || cfg.IsNamed() {
+		cfg.Type = old.Type
+	}
 	if err := cfg.Normalize(); err != nil {
 		return Item{}, err
 	}
 
-	// 目标、边缘 IP 版本或 Token 变化时，运行中/启动中/已暂停都需要重启（暂停偏好在重启后由 Start 恢复）
+	// 目标、边缘 IP 版本、Token 或隧道类型变化时，运行中/启动中/已暂停都需要重启（暂停偏好在重启后由 Start 恢复）
 	state, _, _, _, _ := m.getInstance(id).snapshot()
 	live := state == StateRunning || state == StateStarting || state == StatePaused
-	restart := live && (cfg.Target() != old.Target() || cfg.EdgeIPArg() != old.EdgeIPArg() || cfg.Token != old.Token)
+	restart := live && (cfg.Target() != old.Target() || cfg.EdgeIPArg() != old.EdgeIPArg() || cfg.Token != old.Token || cfg.Type != old.Type)
 
 	// 先落库：配置校验或写入失败时不会连带停掉正在运行的隧道
 	saved, err := m.st.Update(id, cfg)
@@ -355,7 +415,7 @@ func (m *Manager) Pause(id string) error {
 		return store.ErrNotFound
 	}
 	// 命名隧道 ingress 由云端下发，本地无代理层，无法切换到维护页
-	if cfg.IsNamed() {
+	if !cfg.CanPause() {
 		return ErrNotPausable
 	}
 	in := m.getInstance(id)
@@ -396,7 +456,7 @@ func (m *Manager) Resume(id string) error {
 		return store.ErrNotFound
 	}
 	// 命名隧道不支持暂停，也就无所谓恢复
-	if cfg.IsNamed() {
+	if !cfg.CanPause() {
 		return ErrNotPausable
 	}
 	in := m.getInstance(id)

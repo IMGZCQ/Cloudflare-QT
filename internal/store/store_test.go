@@ -1,0 +1,80 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+	return &Store{path: filepath.Join(t.TempDir(), "tunnels.json")}
+}
+
+// blockFlush 把存储文件路径替换为目录，使 flush 的原子重命名必然失败
+func blockFlush(t *testing.T, s *Store) {
+	t.Helper()
+	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove store file: %v", err)
+	}
+	if err := os.Mkdir(s.path, 0o700); err != nil {
+		t.Fatalf("create blocking directory: %v", err)
+	}
+}
+
+func TestAddRollbackWhenFlushFails(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.flush(); err != nil {
+		t.Fatalf("init flush: %v", err)
+	}
+	blockFlush(t, s)
+
+	_, err := s.Add(Tunnel{Type: TypeQuick, Scheme: "http", Host: "127.0.0.1", Port: 8080})
+	if err == nil {
+		t.Fatal("expected flush error, got nil")
+	}
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("memory state not rolled back after failed add: %+v", got)
+	}
+}
+
+func TestUpdateRollbackWhenFlushFails(t *testing.T) {
+	s := newTestStore(t)
+	original, err := s.Add(Tunnel{Type: TypeQuick, Scheme: "http", Host: "127.0.0.1", Port: 8080, Name: "原配置"})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	blockFlush(t, s)
+
+	_, err = s.Update(original.ID, Tunnel{Type: TypeQuick, Scheme: "http", Host: "127.0.0.1", Port: 9090, Name: "新配置"})
+	if err == nil {
+		t.Fatal("expected flush error, got nil")
+	}
+	got, ok := s.Get(original.ID)
+	if !ok {
+		t.Fatal("original tunnel missing after failed update")
+	}
+	if got.Port != original.Port || got.Name != original.Name {
+		t.Fatalf("memory state not rolled back after failed update: %+v", got)
+	}
+}
+
+func TestEnsureSrvusIndexRollbackWhenFlushFails(t *testing.T) {
+	s := newTestStore(t)
+	added, err := s.Add(Tunnel{Type: TypeQuick, Scheme: "http", Host: "127.0.0.1", Port: 8080})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	blockFlush(t, s)
+
+	if _, err := s.EnsureSrvusIndex(added.ID); err == nil {
+		t.Fatal("expected flush error, got nil")
+	}
+	got, ok := s.Get(added.ID)
+	if !ok {
+		t.Fatal("tunnel missing after failed EnsureSrvusIndex")
+	}
+	if got.SrvusIndex != 0 {
+		t.Fatalf("SrvusIndex not rolled back: %d", got.SrvusIndex)
+	}
+}
