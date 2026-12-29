@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type BinaryStatus, type TunnelItem, type TunnelPayload } from './api'
 import { appVersion } from './appInfo'
 import TunnelForm from './components/TunnelForm.vue'
@@ -8,9 +8,11 @@ import TunnelCard from './components/TunnelCard.vue'
 import TunnelCompactCard from './components/TunnelCompactCard.vue'
 import LogPanel from './components/LogPanel.vue'
 import ModalShell from './components/ModalShell.vue'
-import AboutDialog from './components/AboutDialog.vue'
-import QrDialog from './components/QrDialog.vue'
 import Icon from './components/Icon.vue'
+
+// 非首屏弹窗按需加载：二维码生成库与关于信息只在打开时请求
+const QrDialog = defineAsyncComponent(() => import('./components/QrDialog.vue'))
+const AboutDialog = defineAsyncComponent(() => import('./components/AboutDialog.vue'))
 
 const items = ref<TunnelItem[]>([])
 const binary = ref<BinaryStatus | null>(null)
@@ -71,8 +73,14 @@ watch(theme, (v) => {
   localStorage.setItem(THEME_KEY, v)
 })
 
-let timer: number | undefined
+let pollTimer: number | undefined
+let polling = false
 let etag = ''
+
+// 轮询分级：过渡态（启动中/重连中/即将到期的自动重试/操作进行中）3 秒，稳定态 15 秒；
+// 页面隐藏时完全暂停定时器，切回前台立即刷新一次并重新按当前状态安排下一次轮询
+const FAST_POLL_MS = 3000
+const SLOW_POLL_MS = 15000
 
 // 首次/唯一隧道提示：创建成功且当前仅此一条时给出初始化提示，10 秒后消失
 
@@ -102,25 +110,55 @@ async function refresh() {
   }
 }
 
+function hasTransientState(): boolean {
+  if (Object.values(busy.value).some(Boolean)) return true
+  const now = Date.now() / 1000
+  return items.value.some(
+    (i) =>
+      i.state === 'starting' ||
+      i.state === 'reconnecting' ||
+      (i.nextRetryAt > 0 && i.nextRetryAt - now <= 10),
+  )
+}
+
+function schedulePoll() {
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer)
+    pollTimer = undefined
+  }
+  if (!polling || document.hidden) return
+  const delay = hasTransientState() ? FAST_POLL_MS : SLOW_POLL_MS
+  pollTimer = window.setTimeout(async () => {
+    pollTimer = undefined
+    await refresh()
+    schedulePoll()
+  }, delay)
+}
+
 function startPolling() {
-  stopPolling()
-  timer = window.setInterval(() => {
-    // 页面不可见时跳过轮询，减少后台 CPU/网络开销
-    if (document.hidden) return
-    refresh()
-  }, 3000)
+  polling = true
+  schedulePoll()
 }
 
 function stopPolling() {
-  if (timer) {
-    window.clearInterval(timer)
-    timer = undefined
+  polling = false
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer)
+    pollTimer = undefined
   }
 }
 
 function onVisibilityChange() {
-  // 页面重新可见时立即刷新一次，保证数据及时
-  if (!document.hidden) refresh()
+  if (document.hidden) {
+    // 页面隐藏：清掉定时器，避免后台无意义轮询
+    if (pollTimer !== undefined) {
+      window.clearTimeout(pollTimer)
+      pollTimer = undefined
+    }
+    return
+  }
+  // 页面重新可见：立即刷新一次，再按最新状态重新安排轮询
+  refresh().finally(schedulePoll)
 }
 
 // 统一处理返回结构：后端在“配置已保存但启动失败”时会同时返回 item 和 error
@@ -141,6 +179,8 @@ async function withBusy(id: string, fn: () => Promise<void>) {
     notify((e as Error).message, 'err')
   } finally {
     busy.value = { ...busy.value, [id]: false }
+    // 操作完成后立即按最新状态重新安排轮询（例如刚启动进入过渡态时切回高频）
+    schedulePoll()
   }
 }
 
@@ -325,9 +365,9 @@ async function confirmResetDomains() {
 }
 
 onMounted(() => {
-  refresh()
-  loadAnnouncement()
   startPolling()
+  refresh().finally(schedulePoll)
+  loadAnnouncement()
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 

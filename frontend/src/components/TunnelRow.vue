@@ -165,6 +165,11 @@ const { confirming, doConfirm } = useConfirm(
   border-left-color: var(--warn);
 }
 
+.row.state-reconnecting .spinner {
+  border-color: var(--warn);
+  border-top-color: transparent;
+}
+
 .row.state-error {
   border-left-color: var(--err);
 }
