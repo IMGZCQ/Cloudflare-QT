@@ -78,3 +78,36 @@ func TestEnsureSrvusIndexRollbackWhenFlushFails(t *testing.T) {
 		t.Fatalf("SrvusIndex not rolled back: %d", got.SrvusIndex)
 	}
 }
+
+func TestParseTargetIPv6(t *testing.T) {
+	parsed, err := ParseTarget("http://[::1]:8080/app?x=1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if parsed.Host != "::1" {
+		t.Fatalf("host = %q, want ::1", parsed.Host)
+	}
+	if got := parsed.Target(); got != "http://[::1]:8080/app?x=1" {
+		t.Fatalf("target = %q", got)
+	}
+}
+
+func TestNormalizeStripsIPv6Brackets(t *testing.T) {
+	tun := Tunnel{Type: TypeQuick, Scheme: "http", Host: "[::1]", Port: 8080}
+	if err := tun.Normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if tun.Host != "::1" {
+		t.Fatalf("host = %q, want ::1", tun.Host)
+	}
+	if got := tun.Target(); got != "http://[::1]:8080" {
+		t.Fatalf("target = %q", got)
+	}
+}
+
+func TestTargetIPv4Unchanged(t *testing.T) {
+	tun := Tunnel{Scheme: "https", Host: "nas.local", Port: 5666, Path: "/web"}
+	if got := tun.Target(); got != "https://nas.local:5666/web" {
+		t.Fatalf("target = %q", got)
+	}
+}

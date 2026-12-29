@@ -3,31 +3,41 @@ import { computed } from 'vue'
 import type { TunnelItem } from '../api'
 import { useCopy } from '../composables/useCopy'
 import { useConfirm } from '../composables/useConfirm'
-import { maskUrl } from '../utils'
+import { formatLocalTarget, maskUrl } from '../utils'
 import Icon from './Icon.vue'
 import TunnelBadge from './TunnelBadge.vue'
 import RetryCountdown from './RetryCountdown.vue'
 
 const props = defineProps<{ item: TunnelItem; busy: boolean }>()
-const emit = defineEmits<{ start: []; stop: []; pause: []; resume: []; edit: []; remove: []; logs: [] }>()
+const emit = defineEmits<{ start: []; stop: []; pause: []; resume: []; edit: []; remove: []; logs: []; qrcode: [] }>()
 
 const stateText: Record<TunnelItem['state'], string> = {
   stopped: '已停止',
   starting: '启动中',
   running: '运行中',
   paused: '已暂停',
+  reconnecting: '重连中',
   error: '异常',
 }
 
-const running = computed(() => props.item.state === 'running' || props.item.state === 'starting' || props.item.state === 'paused')
+const running = computed(
+  () =>
+    props.item.state === 'running' ||
+    props.item.state === 'starting' ||
+    props.item.state === 'paused' ||
+    props.item.state === 'reconnecting',
+)
 const isNamed = computed(() => props.item.type === 'named')
 const isSrvus = computed(() => props.item.type === 'srvus')
 // 命名隧道没有本地目标地址，仅展示 PID
+const localUrl = computed(() =>
+  isNamed.value
+    ? ''
+    : formatLocalTarget(props.item.scheme, props.item.host, props.item.port, props.item.path || ''),
+)
 const targetText = computed(() => {
   const parts: string[] = []
-  if (!isNamed.value) {
-    parts.push(`${props.item.scheme}://${props.item.host}:${props.item.port}${props.item.path || ''}`)
-  }
+  if (localUrl.value) parts.push(localUrl.value)
   if (props.item.pid) parts.push(`PID ${props.item.pid}`)
   return parts.join(' · ')
 })
@@ -50,15 +60,23 @@ const { confirming, doConfirm } = useConfirm(
       <div class="title">
         <TunnelBadge :id="item.id" :state="item.state" :version="item.faviconMtime" :dot-size="16" :icon-size="28" />
         <strong>{{ item.name }}</strong>
-        <span class="state">{{ stateText[item.state] }}<span v-if="item.state === 'starting'" class="spinner"></span></span>
-        <span v-if="targetText" class="target"> {{ targetText }}</span>
+        <span class="state">{{ stateText[item.state] }}<span v-if="item.state === 'starting' || item.state === 'reconnecting'" class="spinner"></span></span>
+        <span v-if="targetText" class="target">
+          <a v-if="localUrl" :href="localUrl" target="_blank" rel="noreferrer">{{ localUrl }}</a>
+          <template v-if="localUrl && item.pid"> · </template>
+          <template v-if="item.pid">PID {{ item.pid }}</template>
+        </span>
       </div>
-      <div v-if="item.url" class="url">
+      <div v-if="item.url" class="url" :class="{ stale: item.state === 'reconnecting' }">
         <a ref="urlRef" :href="item.url" target="_blank" rel="noreferrer">{{ maskUrl(item.url) }}</a>
         <button class="mini" title="复制" aria-label="复制" @click="copy"><Icon name="copy" /></button>
+        <button class="mini" title="公网地址二维码" aria-label="二维码" @click="emit('qrcode')"><Icon name="qr" /></button>
         <span v-if="copyTip" class="tip">{{ copyTip }}</span>
       </div>
       <div v-else-if="item.lastError" class="err">{{ item.lastError }}</div>
+      <div v-if="item.state === 'reconnecting'" class="reconnect">
+        {{ item.lastError || '连接已断开，正在自动重连…' }}
+      </div>
       <div v-if="item.nextRetryAt" class="retry-line">
         <RetryCountdown :next-retry-at="item.nextRetryAt" :attempt="item.retryAttempt" :total="item.retryMax" />
       </div>
@@ -143,6 +161,10 @@ const { confirming, doConfirm } = useConfirm(
   border-left-color: var(--warn);
 }
 
+.row.state-reconnecting {
+  border-left-color: var(--warn);
+}
+
 .row.state-error {
   border-left-color: var(--err);
 }
@@ -188,6 +210,16 @@ const { confirming, doConfirm } = useConfirm(
   white-space: nowrap;
 }
 
+.target a,
+.target a:visited {
+  color: inherit;
+  text-decoration: none;
+}
+
+.target a:hover {
+  text-decoration: underline;
+}
+
 .url {
   display: flex;
   align-items: center;
@@ -200,6 +232,22 @@ const { confirming, doConfirm } = useConfirm(
   color: var(--accent);
   font-size: 13px;
   word-break: break-all;
+}
+
+.url.stale a {
+  color: var(--muted);
+}
+
+.reconnect {
+  margin-top: 6px;
+  color: var(--warn-text);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.state .spinner {
+  border-color: var(--warn);
+  border-top-color: transparent;
 }
 
 .err {

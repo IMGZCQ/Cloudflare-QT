@@ -92,14 +92,14 @@ func (p *localProxy) stop() {
 func (p *localProxy) setPaused(paused bool) { p.paused.Store(paused) }
 
 func (p *localProxy) handle(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/bg.webp" {
-		w.Header().Set("Content-Type", "image/webp")
-		// 静态资源内容固定，长缓存避免暂停页反复拉取
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-		_, _ = w.Write(bgWebp)
-		return
-	}
 	if p.paused.Load() {
+		if r.URL.Path == "/bg.webp" {
+			w.Header().Set("Content-Type", "image/webp")
+			// 静态资源内容固定，长缓存避免暂停页反复拉取
+			w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+			_, _ = w.Write(bgWebp)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(maintenancePage))

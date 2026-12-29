@@ -94,13 +94,14 @@ func (m *Manager) startOnce(ctx context.Context, id string) error {
 		in.mu.Unlock()
 		return err
 	}
-	if in.state == StateRunning || in.state == StateStarting || in.state == StatePaused {
+	if in.state == StateRunning || in.state == StateStarting || in.state == StatePaused || in.state == StateReconnecting {
 		in.mu.Unlock()
 		return ErrAlreadyRunning
 	}
 	in.state = StateStarting
 	in.url = ""
 	in.lastError = ""
+	in.pausedBeforeDrop = false
 	in.stopping = false
 	in.exitCh = make(chan struct{})
 	in.mu.Unlock()
@@ -345,7 +346,7 @@ func (m *Manager) StartAsync(id string) error {
 	state := in.state
 	pending := in.pending
 	in.mu.Unlock()
-	if pending || state == StateRunning || state == StateStarting || state == StatePaused {
+	if pending || state == StateRunning || state == StateStarting || state == StatePaused || state == StateReconnecting {
 		return ErrAlreadyRunning
 	}
 	m.startAsync(id)
@@ -607,7 +608,7 @@ func (m *Manager) ResetSrvusDomains() (restarted int, failed int, err error) {
 	for _, cfg := range m.st.List() {
 		in := m.getInstance(cfg.ID)
 		state, _, _, _, _ := in.snapshot()
-		active := state == StateRunning || state == StatePaused || state == StateStarting
+		active := state == StateRunning || state == StatePaused || state == StateStarting || state == StateReconnecting
 		if !active {
 			continue
 		}

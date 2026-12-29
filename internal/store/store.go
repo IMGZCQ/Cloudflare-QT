@@ -28,6 +28,10 @@ const (
 // maxSrvusIndex SRV.US 隧道序号上限（对应 ssh -R 的端口位）
 const maxSrvusIndex = 65535
 
+// TokenMask 命名隧道 Token 的脱敏占位。列表接口只下发该占位，
+// 编辑时留空或原样回传占位都表示保持已保存的 Token 不变。
+const TokenMask = "••••••••"
+
 // Tunnel 一条隧道配置（临时隧道的公网地址每次启动都会变化，因此不持久化）
 type Tunnel struct {
 	ID            string `json:"id"`
@@ -65,9 +69,13 @@ func (t Tunnel) CanPause() bool {
 	return !t.IsNamed()
 }
 
-// Target 拼出本地目标地址（快捷隧道与 SRV.US 隧道使用）
+// Target 拼出本地目标地址（快捷隧道与 SRV.US 隧道使用）；IPv6 字面量自动加方括号
 func (t Tunnel) Target() string {
-	return fmt.Sprintf("%s://%s:%d%s", t.Scheme, t.Host, t.Port, t.Path)
+	host := t.Host
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s://%s:%d%s", t.Scheme, host, t.Port, t.Path)
 }
 
 // EdgeIPArg 返回 cloudflared --edge-ip-version 的参数值；空/未知值一律按 IPv4 处理
@@ -146,6 +154,10 @@ func (t *Tunnel) Normalize() error {
 	}
 	if t.Host == "" {
 		t.Host = "127.0.0.1"
+	}
+	// 兼容用户输入带方括号的 IPv6 地址（如 [::1]），统一存为不带括号的形式，由 Target() 负责补括号
+	if strings.HasPrefix(t.Host, "[") && strings.HasSuffix(t.Host, "]") {
+		t.Host = t.Host[1 : len(t.Host)-1]
 	}
 	if strings.ContainsAny(t.Host, " /\\?#") {
 		return errors.New("本地地址格式不合法")

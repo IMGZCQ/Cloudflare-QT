@@ -1,4 +1,10 @@
-export type TunnelState = 'stopped' | 'starting' | 'running' | 'paused' | 'error'
+export type TunnelState =
+  | 'stopped'
+  | 'starting'
+  | 'running'
+  | 'paused'
+  | 'reconnecting'
+  | 'error'
 
 // 隧道类型：quick 快捷隧道（随机域名）；named 命名隧道（Token 模式）；srvus SRV.US 隧道（SSH 远程转发，域名固定）
 export type TunnelType = 'quick' | 'named' | 'srvus'
@@ -7,7 +13,7 @@ export interface TunnelItem {
   id: string
   name: string
   type: TunnelType
-  token: string
+  token: string // 命名隧道 Token：列表接口仅返回脱敏占位，不回传明文
   scheme: string
   host: string
   port: number

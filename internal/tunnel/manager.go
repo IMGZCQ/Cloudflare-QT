@@ -20,7 +20,9 @@ const (
 	StateStarting State = "starting"
 	StateRunning  State = "running"
 	StatePaused   State = "paused"
-	StateError    State = "error"
+	// StateReconnecting 连接已断开、后台正在自动重连（SRV.US）；公网地址保留但当前不可用
+	StateReconnecting State = "reconnecting"
+	StateError        State = "error"
 )
 
 // maxLogLines 每条隧道保留的最大日志行数
@@ -57,6 +59,9 @@ type instance struct {
 	requeue   bool               // 后台启动期间配置又变了，需再跑一轮
 	cancel    context.CancelFunc // 取消后台启动任务
 	exitCh    chan struct{}      // wait() 通知 Start() 进程已退出；每轮 Start 重建
+
+	// pausedBeforeDrop 断线重连前是否处于暂停状态，重连成功后据此恢复“已暂停”
+	pausedBeforeDrop bool
 
 	retryAttempt int                // 已安排的限流退避重试次数
 	nextRetryAt  int64              // 下次自动重试的时间（Unix 秒），0 表示无
@@ -174,7 +179,7 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 		if item.IsSrvus() {
 			continue
 		}
-		if item.State == StateRunning || item.State == StateStarting || item.State == StatePaused {
+		if item.State == StateRunning || item.State == StateStarting || item.State == StatePaused || item.State == StateReconnecting {
 			running[item.ID] = true
 		}
 	}
@@ -191,14 +196,13 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 	installErr := m.bin.Install()
 	atomic.StoreInt32(&m.updating, 0)
 
-	// 无论替换成功与否都重启更新前正在运行的隧道（替换失败时旧内核仍在原位，可正常拉起）
+	// 无论替换成功与否都重启更新前正在运行的隧道（替换失败时旧内核仍在原位，可正常拉起）。
+	// 重启放到后台异步进行，避免隧道较多时接口长时间阻塞；失败原因会记录到对应隧道的状态与日志
 	for _, cfg := range m.st.List() {
 		if cfg.IsSrvus() || !running[cfg.ID] {
 			continue
 		}
-		if err := m.Start(ctx, cfg.ID); err != nil {
-			m.getInstance(cfg.ID).appendLog("内核更新后重启失败: " + err.Error())
-		}
+		m.startAsync(cfg.ID)
 	}
 	if installErr != nil {
 		return false, installErr
@@ -229,8 +233,44 @@ func (m *Manager) newSrvusProvider(cfg store.Tunnel, localAddr string, in *insta
 		localAddr: localAddr,
 		logf:      in.appendLog,
 		setURL:    func(u string) { m.setInstanceURL(in, prov, u) },
+		linkDown:  func(reason string) { m.setLinkDown(in, prov, reason) },
+		linkUp:    func() { m.setLinkUp(in, prov) },
 	})
 	return prov
+}
+
+// setLinkDown 隧道连接断开或重连失败：从“运行中/已暂停”切到“重连中”，保留公网地址并记录原因，
+// 不再让界面把已断开的连接显示为正常运行。仅当 prov 仍是当前 provider 时生效。
+func (m *Manager) setLinkDown(in *instance, prov provider, reason string) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.prov != prov {
+		return
+	}
+	switch in.state {
+	case StateRunning, StatePaused:
+		in.pausedBeforeDrop = in.state == StatePaused
+		in.state = StateReconnecting
+		in.lastError = reason
+	case StateReconnecting:
+		in.lastError = reason
+	}
+}
+
+// setLinkUp 重连成功：恢复断线前的运行状态并清除重连提示。仅当 prov 仍是当前 provider 时生效。
+func (m *Manager) setLinkUp(in *instance, prov provider) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.prov != prov || in.state != StateReconnecting {
+		return
+	}
+	if in.pausedBeforeDrop {
+		in.state = StatePaused
+	} else {
+		in.state = StateRunning
+	}
+	in.pausedBeforeDrop = false
+	in.lastError = ""
 }
 
 // setInstanceURL 运行中更新公网地址（命名隧道云端下发 / SRV.US 重连后回填）。
@@ -241,9 +281,9 @@ func (m *Manager) setInstanceURL(in *instance, prov provider, u string) {
 		in.mu.Unlock()
 		return
 	}
-	changed := in.url != u && (in.state == StateStarting || in.state == StateRunning)
+	changed := in.url != u && (in.state == StateStarting || in.state == StateRunning || in.state == StateReconnecting)
 	in.url = u
-	running := in.state == StateRunning
+	running := in.state == StateRunning || in.state == StateReconnecting
 	in.mu.Unlock()
 	if changed && running {
 		in.appendLog("隧道地址: " + u)
@@ -277,6 +317,10 @@ func (m *Manager) itemOf(cfg store.Tunnel) Item {
 	state, url, pid, startedAt, lastErr := in.snapshot()
 	retryAttempt, retryMax, nextRetryAt := in.retrySnapshot()
 	_, favMtime := m.FaviconInfo(cfg.ID)
+	// 不向接口调用方暴露命名隧道 Token 明文
+	if cfg.Token != "" {
+		cfg.Token = store.TokenMask
+	}
 	return Item{
 		Tunnel:       cfg,
 		State:        state,
@@ -331,13 +375,17 @@ func (m *Manager) Update(id string, cfg store.Tunnel) (Item, error) {
 	if old.IsNamed() || cfg.IsNamed() {
 		cfg.Type = old.Type
 	}
+	// 列表接口不下发 Token 明文：编辑命名隧道时留空或回传脱敏占位，均沿用已保存的 Token
+	if old.IsNamed() && (cfg.Token == "" || cfg.Token == store.TokenMask) {
+		cfg.Token = old.Token
+	}
 	if err := cfg.Normalize(); err != nil {
 		return Item{}, err
 	}
 
 	// 目标、边缘 IP 版本、Token 或隧道类型变化时，运行中/启动中/已暂停都需要重启（暂停偏好在重启后由 Start 恢复）
 	state, _, _, _, _ := m.getInstance(id).snapshot()
-	live := state == StateRunning || state == StateStarting || state == StatePaused
+	live := state == StateRunning || state == StateStarting || state == StatePaused || state == StateReconnecting
 	restart := live && (cfg.Target() != old.Target() || cfg.EdgeIPArg() != old.EdgeIPArg() || cfg.Token != old.Token || cfg.Type != old.Type)
 
 	// 先落库：配置校验或写入失败时不会连带停掉正在运行的隧道

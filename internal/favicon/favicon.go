@@ -30,7 +30,22 @@ const (
 	fetchTimeout   = 15 * time.Second
 	maxConcurrency = 4
 	userAgent      = "CF-QuickTunnel-Favicon/1.0"
+	maxHTMLBytes   = 512 << 10 // 目标页面最多读取 512KB，足够解析 <head> 中的图标声明
+	maxIconBytes   = 6 << 20   // 单个图标文件最大 6MB，避免异常大文件占用内存与磁盘
 )
+
+// httpClient 全局复用连接池，避免每次抓取新建 Transport 后空闲连接无法回收。
+// 内网 HTTPS 服务常用自签名证书（如路由器/NAS 管理页），必须跳过证书校验才能抓取。
+// 安全性：favicon 仅用于 UI 展示，不传输敏感数据，跳过校验可接受。
+var httpClient = &http.Client{
+	Timeout: fetchTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     90 * time.Second,
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+	},
+}
 
 // 匹配 <link> 标签整体，便于再提取内部属性
 var linkPattern = regexp.MustCompile(`(?is)<link\b[^>]*>`)
@@ -167,7 +182,7 @@ func fetchBestIcon(ctx context.Context, target string) ([]byte, string, error) {
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	client := newHTTPClient()
+	client := httpClient
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, "", err
@@ -176,7 +191,7 @@ func fetchBestIcon(ctx context.Context, target string) ([]byte, string, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTMLBytes))
 	if err != nil {
 		return nil, "", err
 	}
@@ -356,9 +371,12 @@ func downloadOne(ctx context.Context, client *http.Client, rawURL string) ([]byt
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxIconBytes+1))
 	if err != nil || len(data) == 0 {
 		return nil, "", fmt.Errorf("空文件")
+	}
+	if len(data) > maxIconBytes {
+		return nil, "", fmt.Errorf("图标文件超过 %d KB 上限", maxIconBytes>>10)
 	}
 	// 防止把 HTML 错误页当成图标
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -409,18 +427,6 @@ func (c *Cache) flushLocked() error {
 		return err
 	}
 	return os.Rename(tmp, c.metaPath())
-}
-
-// newHTTPClient 创建 HTTP 客户端。
-// 内网 HTTPS 服务常用自签名证书（如路由器/NAS 管理页），必须跳过证书校验才能抓取。
-// 安全性：favicon 仅用于 UI 展示，不传输敏感数据，跳过校验可接受。
-func newHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: fetchTimeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
 }
 
 // hashTarget 计算目标地址的短 hash

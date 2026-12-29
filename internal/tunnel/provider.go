@@ -22,6 +22,10 @@ type providerDeps struct {
 	localAddr string       // 本地代理地址（快捷隧道 / SRV.US 隧道），命名隧道为空
 	logf      func(string) // 追加隧道日志
 	setURL    func(string) // 运行中更新公网地址（命名隧道云端下发、SRV.US 重连后回填）
+	// linkDown / linkUp 连接健康状态回调（目前仅 SRV.US 使用）：
+	// 连接断开或重连失败时调用 linkDown 进入“重连中”，重连成功后调用 linkUp 恢复。
+	linkDown func(reason string)
+	linkUp   func()
 }
 
 // rateLimitError Cloudflare 限流导致的启动失败，可按退避策略自动重试

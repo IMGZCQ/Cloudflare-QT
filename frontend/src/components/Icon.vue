@@ -1,6 +1,6 @@
 <script setup lang="ts">
 defineProps<{
-  name: 'play' | 'stop' | 'pause' | 'resume' | 'edit' | 'logs' | 'trash' | 'copy' | 'check' | 'view-list' | 'view-grid' | 'view-compact' | 'sun' | 'moon'
+  name: 'play' | 'stop' | 'pause' | 'resume' | 'edit' | 'logs' | 'trash' | 'copy' | 'check' | 'qr' | 'view-list' | 'view-grid' | 'view-compact' | 'sun' | 'moon'
 }>()
 </script>
 
@@ -49,6 +49,16 @@ defineProps<{
   <!-- 对勾 -->
   <svg v-else-if="name === 'check'" viewBox="0 0 24 24" aria-hidden="true">
     <path d="M5 12l5 5L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+
+  <!-- 二维码：三个定位方块 + 右下角码点 -->
+  <svg v-else-if="name === 'qr'" viewBox="0 0 24 24" aria-hidden="true">
+    <rect x="3" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/>
+    <rect x="14" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/>
+    <rect x="3" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/>
+    <rect x="14" y="14" width="3" height="3" fill="currentColor"/>
+    <rect x="18.5" y="18.5" width="3" height="3" fill="currentColor"/>
+    <path d="M19 14.5v1.5M14.5 19H16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
   </svg>
 
   <!-- 列表视图：三行 -->

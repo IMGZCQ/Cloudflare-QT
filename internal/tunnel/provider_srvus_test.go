@@ -76,6 +76,35 @@ func waitProviderResult(t *testing.T, ch <-chan error) error {
 	}
 }
 
+// TestSrvusStartTimesOutStalledHandshake 服务端只接受 TCP 却不回 SSH banner 时，
+// 启动应在连接超时后返回错误并结束 provider，而不是一直卡在“启动中”。
+func TestSrvusStartTimesOutStalledHandshake(t *testing.T) {
+	accepted, addr := startBlockedHandshake(t)
+	oldAddr := srvusServerAddr
+	srvusServerAddr = addr
+	t.Cleanup(func() { srvusServerAddr = oldAddr })
+	oldTimeout := srvusConnectTimeout
+	srvusConnectTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { srvusConnectTimeout = oldTimeout })
+
+	p := newTestSrvusProvider(t)
+	start := time.Now()
+	_, err := p.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected error when SSH handshake stalls")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Start should time out promptly, took %s", elapsed)
+	}
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("provider Done not closed after handshake timeout")
+	}
+	_ = waitAccepted(t, accepted)
+	p.Stop()
+}
+
 func TestSrvusStartCanceledDuringHandshake(t *testing.T) {
 	accepted, addr := startBlockedHandshake(t)
 	oldAddr := srvusServerAddr

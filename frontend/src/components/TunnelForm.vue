@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue'
 import type { TunnelItem, TunnelPayload, TunnelType } from '../api'
+import { formatLocalTarget } from '../utils'
 
 const props = defineProps<{ editing: TunnelItem | null }>()
 const emit = defineEmits<{
@@ -20,6 +21,8 @@ const form = reactive({
 
 const isNamed = computed(() => form.type === 'named')
 const isSrvus = computed(() => form.type === 'srvus')
+// 列表接口只返回脱敏占位，编辑已有命名隧道时 Token 输入框留空即表示保持原 Token 不变
+const hasSavedToken = computed(() => props.editing?.type === 'named' && !!props.editing?.token)
 // 命名隧道的连接方式与配置强绑定，创建后不可更改；快捷隧道与 SRV.US 隧道允许互转
 const typeLocked = computed(() => props.editing?.type === 'named')
 const typeOptions = computed<{ value: TunnelType; label: string }[]>(() => {
@@ -42,8 +45,11 @@ watch(
   (item) => {
     form.name = item?.name ?? ''
     form.type = item?.type ?? 'srvus'
-    form.token = item?.token ?? ''
-    form.target = item ? `${item.scheme}://${item.host}:${item.port}${item.path}` : 'http://127.0.0.1:5666'
+    // 命名隧道 Token 不回显（接口只给脱敏占位），留空提交由后端沿用旧 Token
+    form.token = ''
+    form.target = item
+      ? formatLocalTarget(item.scheme, item.host, item.port, item.path)
+      : 'http://127.0.0.1:5666'
     form.edgeIpVersion = item?.edgeIpVersion || '4'
     form.autoStart = item?.autoStart ?? true
   },
@@ -118,8 +124,8 @@ function onTokenPaste(e: ClipboardEvent) {
         <span>Token</span>
         <input
           v-model="form.token"
-          placeholder="粘贴命名隧道 Token，或直接粘贴 cloudflared 安装命令"
-          required
+          :placeholder="hasSavedToken ? '已配置 Token，留空保持不变' : '粘贴命名隧道 Token，或直接粘贴 cloudflared 安装命令'"
+          :required="!hasSavedToken"
           @paste="onTokenPaste"
           @blur="form.token = extractToken(form.token)"
         />

@@ -22,14 +22,15 @@ const (
 	srvusAddr = "srv.us:22"
 	// srvusUser 使用 nomatch 跳过 GitHub/GitLab 用户名校验，避免额外的账户查询
 	srvusUser = "nomatch"
-	// srvusConnectTimeout 单次连接（含握手与读取地址）超时
-	srvusConnectTimeout = 25 * time.Second
 	// srvusPingInterval 连接保活间隔，用于尽快发现静默断线
 	srvusPingInterval = 20 * time.Second
 	// srvusReconnectMin / srvusReconnectMax 断线重连的退避区间
 	srvusReconnectMin = 3 * time.Second
 	srvusReconnectMax = 60 * time.Second
 )
+
+// srvusConnectTimeout 单次连接（含拨号、握手与读取地址）超时；测试时可缩短
+var srvusConnectTimeout = 25 * time.Second
 
 // srvusURLPattern 匹配 srv.us 在 session 通道输出的公网地址
 var srvusURLPattern = regexp.MustCompile(`https://[a-z2-7]+\.srv\.us/?`)
@@ -168,10 +169,14 @@ func (p *srvusProvider) connect(ctx context.Context) (*srvusConn, string, error)
 	}
 
 	dialer := net.Dialer{Timeout: srvusConnectTimeout}
+	start := time.Now()
 	raw, err := dialer.DialContext(ctx, "tcp", srvusServerAddr)
 	if err != nil {
 		return nil, "", fmt.Errorf("连接 %s 失败: %w", srvusServerAddr, err)
 	}
+	// 拨号、握手、打开 session、请求转发与读取地址共用同一个总超时，
+	// 避免对端只接受 TCP 却不响应时永远卡在“启动中”
+	_ = raw.SetDeadline(start.Add(srvusConnectTimeout))
 	// SSH 握手、打开 session、转发请求与读取地址都不接收 ctx，这里在取消时让连接立即到期，
 	// 打断阻塞中的读写；连接建立后清除 deadline，避免影响后续长连接。
 	handshakeDone := make(chan struct{})
@@ -272,6 +277,9 @@ func (p *srvusProvider) maintain(conn *srvusConn) {
 			return
 		}
 		p.deps.logf("SRV.US 连接已断开: " + errText(waitErr))
+		if p.deps.linkDown != nil {
+			p.deps.linkDown("连接已断开（" + errText(waitErr) + "），正在自动重连")
+		}
 
 		for {
 			delay := backoff
@@ -291,10 +299,13 @@ func (p *srvusProvider) maintain(conn *srvusConn) {
 					p.finish(nil)
 					return
 				}
-				p.deps.logf(fmt.Sprintf("SRV.US 重连失败: %v（%s 后重试）", err, backoff))
 				backoff *= 2
 				if backoff > srvusReconnectMax {
 					backoff = srvusReconnectMax
+				}
+				p.deps.logf(fmt.Sprintf("SRV.US 重连失败: %v（%s 后重试）", err, backoff))
+				if p.deps.linkDown != nil {
+					p.deps.linkDown("重连失败：" + err.Error())
 				}
 				continue
 			}
@@ -311,6 +322,9 @@ func (p *srvusProvider) maintain(conn *srvusConn) {
 			}
 			p.deps.logf("SRV.US 重连成功: " + url)
 			p.deps.setURL(url)
+			if p.deps.linkUp != nil {
+				p.deps.linkUp()
+			}
 			conn = next
 			backoff = srvusReconnectMin
 			break

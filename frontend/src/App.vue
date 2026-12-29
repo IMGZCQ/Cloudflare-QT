@@ -9,6 +9,7 @@ import TunnelCompactCard from './components/TunnelCompactCard.vue'
 import LogPanel from './components/LogPanel.vue'
 import ModalShell from './components/ModalShell.vue'
 import AboutDialog from './components/AboutDialog.vue'
+import QrDialog from './components/QrDialog.vue'
 import Icon from './components/Icon.vue'
 
 const items = ref<TunnelItem[]>([])
@@ -211,9 +212,16 @@ async function remove(item: TunnelItem) {
     await api.remove(item.id)
     items.value = items.value.filter((i) => i.id !== item.id)
     if (logId.value === item.id) logId.value = ''
+    if (qrId.value === item.id) qrId.value = ''
     notify('已删除')
   })
 }
+
+// 公网地址二维码弹窗：按 id 关联实时条目，隧道地址变化时二维码同步刷新
+const qrId = ref('')
+const qrItem = computed<TunnelItem | null>(
+  () => items.value.find((i) => i.id === qrId.value) ?? null,
+)
 
 const logItem = computed<TunnelItem | null>(
   () => items.value.find((i) => i.id === logId.value) ?? null,
@@ -416,6 +424,7 @@ onUnmounted(() => {
           @edit="openEdit(item)"
           @remove="remove(item)"
           @logs="logId = logId === item.id ? '' : item.id"
+          @qrcode="qrId = item.id"
         />
         <LogPanel v-if="logId === item.id" :item="item" @close="logId = ''" />
       </template>
@@ -435,6 +444,7 @@ onUnmounted(() => {
         @edit="openEdit(item)"
         @remove="remove(item)"
         @logs="logId = logId === item.id ? '' : item.id"
+        @qrcode="qrId = item.id"
       />
     </div>
 
@@ -449,6 +459,7 @@ onUnmounted(() => {
         @stop="stop(item)"
         @pause="pause(item)"
         @resume="resume(item)"
+        @qrcode="qrId = item.id"
       />
     </div>
 
@@ -482,6 +493,8 @@ onUnmounted(() => {
       </template>
       <LogPanel v-if="logItem" ref="logPanelRef" :item="logItem" @close="logId = ''" />
     </ModalShell>
+
+    <QrDialog v-if="qrItem && qrItem.url" :name="qrItem.name" :url="qrItem.url" @close="qrId = ''" />
 
     <AboutDialog v-if="aboutOpen" @close="aboutOpen = false" />
 
@@ -565,7 +578,7 @@ onUnmounted(() => {
 }
 
 .page {
-  max-width: 940px;
+  max-width: 1320px;
   margin: 0 auto;
   padding: 24px 20px 48px;
 }
@@ -726,11 +739,11 @@ h1 {
   margin-top: 0;
 }
 
-/* 卡片视图：自适应网格。940px 容器默认放下 3 列（280px × 3 + 14 × 2 = 868） */
+/* 卡片视图：自适应网格。1320px 容器一行 4 列（300px × 4 + 14 × 3 = 1242） */
 .grid {
   margin-top: 16px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 14px;
   align-items: stretch;
 }
@@ -739,27 +752,16 @@ h1 {
   height: 100%;
 }
 
-/* 极简视图：更密的网格，940px 容器一行 4 列 */
+/* 极简视图：自适应网格，按可用宽度自动增减列（1320px 容器最多 4 列，每列至少 300px） */
 .compact-grid {
   margin-top: 16px;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 8px;
 }
 
-@media (max-width: 940px) {
-  .compact-grid {
-    grid-template-columns: repeat(3, 1fr);
-  }
-}
-
-@media (max-width: 720px) {
-  .compact-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-@media (max-width: 440px) {
+@media (max-width: 520px) {
+  .grid,
   .compact-grid {
     grid-template-columns: 1fr;
   }

@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { TunnelItem } from '../api'
 import { useCopy } from '../composables/useCopy'
 import { useConfirm } from '../composables/useConfirm'
-import { maskUrl } from '../utils'
+import { formatLocalTarget, maskUrl } from '../utils'
 import Icon from './Icon.vue'
 import TunnelBadge from './TunnelBadge.vue'
 import RetryCountdown from './RetryCountdown.vue'
@@ -17,17 +17,21 @@ const emit = defineEmits<{
   edit: []
   remove: []
   logs: []
+  qrcode: []
 }>()
 
 const isNamed = computed(() => props.item.type === 'named')
 const isSrvus = computed(() => props.item.type === 'srvus')
 
 // 命名隧道没有本地目标地址，仅展示 PID
+const localUrl = computed(() =>
+  isNamed.value
+    ? ''
+    : formatLocalTarget(props.item.scheme, props.item.host, props.item.port, props.item.path || ''),
+)
 const targetText = computed(() => {
   const parts: string[] = []
-  if (!isNamed.value) {
-    parts.push(`${props.item.scheme}://${props.item.host}:${props.item.port}${props.item.path || ''}`)
-  }
+  if (localUrl.value) parts.push(localUrl.value)
   if (props.item.pid) parts.push(`PID ${props.item.pid}`)
   return parts.join(' · ')
 })
@@ -36,7 +40,8 @@ const running = computed(
   () =>
     props.item.state === 'running' ||
     props.item.state === 'starting' ||
-    props.item.state === 'paused',
+    props.item.state === 'paused' ||
+    props.item.state === 'reconnecting',
 )
 
 const { copied, copyTip: _copyTip, urlRef, copy } = useCopy(() => props.item.url)
@@ -60,7 +65,7 @@ const { confirming, doConfirm } = useConfirm(
       <div class="title">
         <TunnelBadge :id="item.id" :state="item.state" :version="item.faviconMtime" :dot-size="16" :icon-size="28" />
         <strong>{{ item.name }}</strong>
-        <span v-if="item.state === 'starting'" class="state">
+        <span v-if="item.state === 'starting' || item.state === 'reconnecting'" class="state">
           <span class="spinner"></span>
         </span>
       </div>
@@ -87,17 +92,28 @@ const { confirming, doConfirm } = useConfirm(
         aria-label="恢复"
         @click="emit('resume')"
       ><Icon name="resume" /></button>
-      <button v-else-if="item.state !== 'running'" disabled aria-label="启动中"><Icon name="play" /></button>
+      <button
+        v-else-if="item.state !== 'running'"
+        disabled
+        :aria-label="item.state === 'reconnecting' ? '重连中' : '启动中'"
+      ><Icon name="play" /></button>
     </div>
 
     <div v-if="targetText" class="target-row">
-      <div class="target-text">{{ targetText }}</div>
+      <div class="target-text">
+        <a v-if="localUrl" :href="localUrl" target="_blank" rel="noreferrer">{{ localUrl }}</a>
+        <template v-if="localUrl && item.pid"> · </template>
+        <template v-if="item.pid">PID {{ item.pid }}</template>
+      </div>
     </div>
 
-    <div v-if="item.url" class="url-card">
+    <div v-if="item.url" class="url-card" :class="{ stale: item.state === 'reconnecting' }">
       <a ref="urlRef" :href="item.url" target="_blank" rel="noreferrer">{{ maskUrl(item.url) }}</a>
     </div>
     <div v-else-if="item.lastError" class="err">{{ item.lastError }}</div>
+    <div v-if="item.state === 'reconnecting'" class="reconnect">
+      {{ item.lastError || '连接已断开，正在自动重连…' }}
+    </div>
 
     <div v-if="item.nextRetryAt" class="retry-line">
       <RetryCountdown :next-retry-at="item.nextRetryAt" :attempt="item.retryAttempt" :total="item.retryMax" />
@@ -117,6 +133,12 @@ const { confirming, doConfirm } = useConfirm(
     </div>
 
     <div v-else class="row">
+      <button
+        :disabled="!item.url"
+        :title="item.url ? '公网地址二维码' : '暂无公网地址'"
+        aria-label="二维码"
+        @click="emit('qrcode')"
+      ><Icon name="qr" /></button>
       <button
         :class="{ copied }"
         :disabled="!item.url"
@@ -173,6 +195,15 @@ const { confirming, doConfirm } = useConfirm(
 
 .card.state-paused {
   border-left-color: var(--warn);
+}
+
+.card.state-reconnecting {
+  border-left-color: var(--warn);
+}
+
+.card.state-reconnecting .spinner {
+  border-color: var(--warn);
+  border-top-color: transparent;
 }
 
 .card.state-error {
@@ -233,6 +264,16 @@ const { confirming, doConfirm } = useConfirm(
   word-break: break-all;
 }
 
+.target-text a,
+.target-text a:visited {
+  color: inherit;
+  text-decoration: none;
+}
+
+.target-text a:hover {
+  text-decoration: underline;
+}
+
 .url-card {
   padding: 10px 12px;
   background: var(--panel-2);
@@ -243,6 +284,16 @@ const { confirming, doConfirm } = useConfirm(
 .url-card a {
   color: var(--accent);
   font-size: 13px;
+  word-break: break-all;
+}
+
+.url-card.stale a {
+  color: var(--muted);
+}
+
+.reconnect {
+  color: var(--warn-text);
+  font-size: 12px;
   word-break: break-all;
 }
 
@@ -259,7 +310,7 @@ const { confirming, doConfirm } = useConfirm(
 
 .row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 8px;
 }
 

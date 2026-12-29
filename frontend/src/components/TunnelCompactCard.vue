@@ -13,6 +13,7 @@ const emit = defineEmits<{
   stop: []
   pause: []
   resume: []
+  qrcode: []
 }>()
 
 const isNamed = computed(() => props.item.type === 'named')
@@ -22,7 +23,8 @@ const running = computed(
   () =>
     props.item.state === 'running' ||
     props.item.state === 'starting' ||
-    props.item.state === 'paused',
+    props.item.state === 'paused' ||
+    props.item.state === 'reconnecting',
 )
 
 const { copied, copyTip: _copyTip, urlRef, copy } = useCopy(() => props.item.url)
@@ -44,7 +46,7 @@ function onCardClick() {
     class="compact"
     :class="['state-' + item.state, { clickable: !!item.url }]"
     :data-compact-id="item.id"
-    :title="item.url ? '点击复制公网地址' : ''"
+    :title="item.state === 'reconnecting' ? '连接已断开，正在自动重连（点击复制公网地址）' : item.url ? '点击复制公网地址' : ''"
     @pointerdown.self="confirming = ''"
     @click="onCardClick"
   >
@@ -59,7 +61,8 @@ function onCardClick() {
         :attempt="item.retryAttempt"
         :total="item.retryMax"
       />
-      <span v-if="item.state === 'starting'" class="spinner"></span>
+      <span v-if="item.state === 'reconnecting'" class="reconnect" :title="item.lastError">重连中</span>
+      <span v-if="item.state === 'starting' || item.state === 'reconnecting'" class="spinner"></span>
     </div>
 
     <div v-if="confirming" class="confirm">
@@ -74,6 +77,13 @@ function onCardClick() {
     </div>
 
     <div v-else class="ops">
+      <button
+        v-if="item.url"
+        title="公网地址二维码"
+        aria-label="二维码"
+        @click.stop="emit('qrcode')"
+      ><Icon name="qr" /></button>
+
       <button
         v-if="item.state === 'stopped' || item.state === 'error'"
         class="primary"
@@ -97,7 +107,11 @@ function onCardClick() {
         aria-label="恢复"
         @click.stop="emit('resume')"
       ><Icon name="resume" /></button>
-      <button v-else-if="item.state !== 'running'" disabled aria-label="启动中"><Icon name="play" /></button>
+      <button
+        v-else-if="item.state !== 'running'"
+        disabled
+        :aria-label="item.state === 'reconnecting' ? '重连中' : '启动中'"
+      ><Icon name="play" /></button>
 
       <button
         v-if="running"
@@ -140,6 +154,22 @@ function onCardClick() {
 
 .compact.state-paused {
   border-left-color: var(--warn);
+}
+
+.compact.state-reconnecting {
+  border-left-color: var(--warn);
+}
+
+.reconnect {
+  color: var(--warn-text);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.compact.state-reconnecting .spinner {
+  border-color: var(--warn);
+  border-top-color: transparent;
 }
 
 .compact.state-error {

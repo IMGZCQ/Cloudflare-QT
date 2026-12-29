@@ -37,5 +37,6 @@ const iconLoaded = ref(false)
 .dot.running { background: var(--ok, #3fb950); }
 .dot.starting { background: var(--accent, #d29922); }
 .dot.paused { background: var(--warn, #d29922); }
+.dot.reconnecting { background: var(--warn, #d29922); }
 .dot.error { background: var(--err, #f85149); }
 </style>
