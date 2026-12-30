@@ -153,7 +153,7 @@ async function download() {
         <button class="primary" @click="copy">
           <Icon :name="copied ? 'check' : 'copy'" />{{ copied ? '已复制' : '复制链接' }}
         </button>
-        <button :disabled="!qr || saving" @click="download">{{ saving ? '生成中…' : '保存 PNG' }}</button>
+        <button :disabled="!qr || saving" @click="download">{{ saving ? '生成中…' : '保存图片' }}</button>
       </div>
       <div v-if="saveError" class="qr-error">{{ saveError }}</div>
       <div v-if="copyTip && !copied" class="qr-copied">{{ copyTip }}</div>
