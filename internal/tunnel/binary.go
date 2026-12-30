@@ -208,28 +208,144 @@ func (b *binary) DownloadToTemp(ctx context.Context) error {
 	return err
 }
 
+// binaryBackupSuffix 更新前旧内核的备份后缀；更新失败或重启校验失败时据此自动回滚
+const binaryBackupSuffix = ".bak"
+
+// probeBinaryVersion 可在测试中替换，用于模拟新内核校验成功/失败
+var probeBinaryVersion = probeVersion
+
+// VerifyDownload 在停止现有隧道前检查已下载的临时文件是否为可运行的新内核。
+// Windows 下临时文件带 .download 后缀无法直接执行，安装后会由 Install 校验并回滚。
+func (b *binary) VerifyDownload() error {
+	dst := filepath.Clean(config.CloudflaredPath())
+	tmp := dst + ".download"
+	info, err := os.Stat(tmp)
+	if err != nil {
+		return fmt.Errorf("没有待安装的更新文件")
+	}
+	if info.IsDir() || info.Size() < minBinarySize {
+		return fmt.Errorf("待安装内核体积异常（%d 字节）", info.Size())
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if probeBinaryVersion(tmp) == "" {
+		os.Remove(tmp)
+		return fmt.Errorf("新内核无法运行（版本检查失败），未停止现有隧道")
+	}
+	return nil
+}
+
+// Verify 检查当前已安装的 cloudflared 是否仍可执行，用于更新后判断隧道启动失败是否由内核引起
+func (b *binary) Verify() error {
+	dst := filepath.Clean(config.CloudflaredPath())
+	info, err := os.Stat(dst)
+	if err != nil {
+		return fmt.Errorf("cloudflared 可执行文件缺失: %w", err)
+	}
+	if info.IsDir() || info.Size() < minBinarySize {
+		return fmt.Errorf("cloudflared 可执行文件体积异常（%d 字节）", info.Size())
+	}
+	if probeBinaryVersion(dst) == "" {
+		return fmt.Errorf("cloudflared 可执行文件无法运行（版本检查失败）")
+	}
+	return nil
+}
+
 // Install 用已下载的临时文件替换 cloudflared 可执行文件。
+// 替换前备份旧内核；新内核权限设置或可执行校验失败时自动恢复旧内核并返回错误。
 // 调用前必须确保没有 cloudflared 进程在运行（Windows 下无法覆盖正在运行的文件）。
 func (b *binary) Install() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	dst := config.CloudflaredPath()
+	version, err := installBinaryFile(config.CloudflaredPath())
+	if err != nil {
+		return err
+	}
+	b.version = version
+	return nil
+}
+
+// Rollback 用更新时保留的备份恢复旧内核（需先停止所有 cloudflared 隧道）
+func (b *binary) Rollback() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	version, err := rollbackBinaryFile(config.CloudflaredPath())
+	if err != nil {
+		return err
+	}
+	b.version = version
+	return nil
+}
+
+// installBinaryFile 安装新内核并在校验失败时自动恢复旧内核；成功返回新内核版本信息
+func installBinaryFile(dst string) (string, error) {
+	dst = filepath.Clean(dst)
 	tmp := dst + ".download"
 	if _, err := os.Stat(tmp); err != nil {
-		return fmt.Errorf("没有待安装的更新文件")
+		return "", fmt.Errorf("没有待安装的更新文件")
 	}
-	// Windows 下无法覆盖正在运行的文件，先删除旧文件
-	os.Remove(dst)
-	if err := os.Rename(tmp, filepath.Clean(dst)); err != nil {
+	backup := dst + binaryBackupSuffix
+	os.Remove(backup)
+	hadOld := false
+	if _, err := os.Stat(dst); err == nil {
+		if err := os.Rename(dst, backup); err != nil {
+			return "", fmt.Errorf("备份旧内核失败: %w", err)
+		}
+		hadOld = true
+	}
+	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
-		return err
+		if hadOld {
+			_ = os.Rename(backup, dst)
+		}
+		return "", err
+	}
+	restore := func(cause error) error {
+		_ = os.Remove(dst)
+		if !hadOld {
+			return cause
+		}
+		if err := os.Rename(backup, dst); err != nil {
+			return fmt.Errorf("%w；恢复旧内核失败: %v", cause, err)
+		}
+		_ = os.Chmod(dst, 0o755)
+		return fmt.Errorf("%w，已自动恢复旧内核", cause)
 	}
 	if err := os.Chmod(dst, 0o755); err != nil {
-		return err
+		return "", restore(fmt.Errorf("设置内核权限失败: %w", err))
 	}
-	b.version = probeVersion(dst)
-	return nil
+	if info, err := os.Stat(dst); err != nil || info.IsDir() || info.Size() < minBinarySize {
+		return "", restore(fmt.Errorf("新内核文件异常"))
+	}
+	version := probeBinaryVersion(dst)
+	if version == "" {
+		return "", restore(fmt.Errorf("新内核无法运行（版本检查失败）"))
+	}
+	return version, nil
+}
+
+// rollbackBinaryFile 用备份恢复旧内核；成功返回旧内核版本信息
+func rollbackBinaryFile(dst string) (string, error) {
+	dst = filepath.Clean(dst)
+	backup := dst + binaryBackupSuffix
+	if _, err := os.Stat(backup); err != nil {
+		return "", fmt.Errorf("没有可回滚的旧内核备份")
+	}
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("移除新内核失败: %w", err)
+	}
+	if err := os.Rename(backup, dst); err != nil {
+		return "", fmt.Errorf("恢复旧内核失败: %w", err)
+	}
+	_ = os.Chmod(dst, 0o755)
+	version := probeBinaryVersion(dst)
+	if version == "" {
+		return "", fmt.Errorf("旧内核校验失败")
+	}
+	return version, nil
 }
 
 // mirrors 返回按优先级排列的下载源前缀

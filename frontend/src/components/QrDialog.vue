@@ -1,54 +1,122 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import qrcode from 'qrcode-generator'
 import ModalShell from './ModalShell.vue'
 import Icon from './Icon.vue'
 import { useCopy } from '../composables/useCopy'
+import appIconUrl from '../assets/app-icon.png'
 
 const props = defineProps<{ name: string; url: string }>()
 const emit = defineEmits<{ close: [] }>()
 
 // 二维码静区宽度（模块数），留白不足会导致扫码识别困难
 const MARGIN = 4
+// 中央图标占二维码边长比例；配合 H 级纠错（约 30% 容错）保证可扫描
+const LOGO_RATIO = 0.2
 
-const qr = computed<{ size: number; path: string } | null>(() => {
+interface QrData {
+  size: number
+  path: string
+  modules: [number, number][]
+  logoSize: number
+  logoBox: number
+  logoX: number
+  logoY: number
+}
+
+const qr = computed<QrData | null>(() => {
   if (!props.url) return null
   try {
-    const code = qrcode(0, 'M')
+    const code = qrcode(0, 'H')
     code.addData(props.url)
     code.make()
     const count = code.getModuleCount()
     const size = count + MARGIN * 2
     let path = ''
+    const modules: [number, number][] = []
     for (let r = 0; r < count; r++) {
       for (let c = 0; c < count; c++) {
-        if (code.isDark(r, c)) path += `M${c + MARGIN} ${r + MARGIN}h1v1h-1z`
+        if (code.isDark(r, c)) {
+          path += `M${c + MARGIN} ${r + MARGIN}h1v1h-1z`
+          modules.push([r, c])
+        }
       }
     }
-    return { size, path }
+    const logoSize = Math.max(3, Math.round(size * LOGO_RATIO))
+    const logoBox = logoSize + Math.max(2, Math.round(logoSize * 0.24))
+    const logoX = (size - logoBox) / 2
+    const logoY = (size - logoBox) / 2
+    return { size, path, modules, logoSize, logoBox, logoX, logoY }
   } catch {
     return null
   }
 })
 
 const { copied, copyTip, copy } = useCopy(() => props.url)
+const saving = ref(false)
+const saveError = ref('')
 
-function download() {
+function loadIcon(): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => resolve(null)
+    img.src = appIconUrl
+  })
+}
+
+async function download() {
   const data = qr.value
-  if (!data) return
-  const scale = 8
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${data.size * scale}" height="${data.size * scale}" viewBox="0 0 ${data.size} ${data.size}" shape-rendering="crispEdges">` +
-    `<rect width="${data.size}" height="${data.size}" fill="#ffffff"/>` +
-    `<path d="${data.path}" fill="#000000"/></svg>`
-  const blob = new Blob([svg], { type: 'image/svg+xml' })
-  const href = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  const safeName = (props.name || 'tunnel').replace(/[\\/:*?"<>|\s]+/g, '_')
-  a.href = href
-  a.download = `${safeName}-qrcode.svg`
-  a.click()
-  URL.revokeObjectURL(href)
+  if (!data || saving.value) return
+  saving.value = true
+  saveError.value = ''
+  try {
+    const scale = Math.max(8, Math.ceil(1024 / data.size))
+    const px = data.size * scale
+    const canvas = document.createElement('canvas')
+    canvas.width = px
+    canvas.height = px
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      saveError.value = '当前浏览器不支持导出 PNG'
+      return
+    }
+    ctx.imageSmoothingEnabled = false
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, px, px)
+    ctx.fillStyle = '#000000'
+    for (const [r, c] of data.modules) {
+      ctx.fillRect((c + MARGIN) * scale, (r + MARGIN) * scale, scale, scale)
+    }
+    // 中央留白并叠加项目图标；图标加载失败时保留完整二维码
+    const img = await loadIcon()
+    if (img) {
+      const boxPx = Math.round(data.logoBox * scale)
+      const iconPx = Math.round(data.logoSize * scale)
+      const bx = Math.round((px - boxPx) / 2)
+      const by = Math.round((px - boxPx) / 2)
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(bx, by, boxPx, boxPx)
+      ctx.imageSmoothingEnabled = true
+      ctx.drawImage(img, Math.round((px - iconPx) / 2), Math.round((px - iconPx) / 2), iconPx, iconPx)
+    }
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+    if (!blob) {
+      saveError.value = '生成 PNG 失败，请重试'
+      return
+    }
+    const href = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    const safeName = (props.name || 'tunnel').replace(/[\\/:*?"<>|\s]+/g, '_')
+    a.href = href
+    a.download = `${safeName}-qrcode.png`
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(href), 1000)
+  } catch {
+    saveError.value = '生成 PNG 失败，请重试'
+  } finally {
+    saving.value = false
+  }
 }
 </script>
 
@@ -59,6 +127,22 @@ function download() {
         <svg :viewBox="`0 0 ${qr.size} ${qr.size}`" role="img" :aria-label="`${name} 公网地址二维码`">
           <rect :width="qr.size" :height="qr.size" fill="#ffffff" />
           <path :d="qr.path" fill="#000000" />
+          <rect
+            :x="qr.logoX"
+            :y="qr.logoY"
+            :width="qr.logoBox"
+            :height="qr.logoBox"
+            :rx="qr.logoBox * 0.16"
+            fill="#ffffff"
+          />
+          <image
+            :href="appIconUrl"
+            :x="qr.logoX + (qr.logoBox - qr.logoSize) / 2"
+            :y="qr.logoY + (qr.logoBox - qr.logoSize) / 2"
+            :width="qr.logoSize"
+            :height="qr.logoSize"
+            preserveAspectRatio="xMidYMid meet"
+          />
         </svg>
       </div>
       <div v-else class="qr-box qr-err">地址过长，无法生成二维码</div>
@@ -69,8 +153,9 @@ function download() {
         <button class="primary" @click="copy">
           <Icon :name="copied ? 'check' : 'copy'" />{{ copied ? '已复制' : '复制链接' }}
         </button>
-        <button :disabled="!qr" @click="download">保存二维码</button>
+        <button :disabled="!qr || saving" @click="download">{{ saving ? '生成中…' : '保存 PNG' }}</button>
       </div>
+      <div v-if="saveError" class="qr-error">{{ saveError }}</div>
       <div v-if="copyTip && !copied" class="qr-copied">{{ copyTip }}</div>
     </div>
   </ModalShell>
@@ -104,6 +189,14 @@ function download() {
   width: 100%;
   height: 100%;
   shape-rendering: crispEdges;
+}
+
+.qr-box svg rect[rx] {
+  shape-rendering: geometricPrecision;
+}
+
+.qr-box svg image {
+  shape-rendering: auto;
 }
 
 .qr-err {
@@ -157,5 +250,10 @@ function download() {
 .qr-copied {
   font-size: 12px;
   color: var(--ok-text);
+}
+
+.qr-error {
+  font-size: 12px;
+  color: var(--err-text);
 }
 </style>

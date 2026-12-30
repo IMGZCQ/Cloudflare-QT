@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,21 +94,44 @@ func (in *instance) snapshot() (State, string, int, int64, string) {
 	return in.state, in.url, in.pid, in.startedAt, in.lastError
 }
 
+// binaryService 抽象 cloudflared 内核生命周期，便于测试更新与回滚流程
+type binaryService interface {
+	Ensure(context.Context) error
+	Download(context.Context) error
+	DownloadToTemp(context.Context) error
+	Install() error
+	Rollback() error
+	VerifyDownload() error
+	Verify() error
+	Status() BinaryStatus
+	LatestVersion(context.Context) (string, error)
+	onReady(func())
+}
+
+// 更新后等待重启隧道离开“启动中”的时间；超时但内核可执行时不回滚，避免误判慢网络
+var (
+	updateVerifyWait = 8 * time.Second
+	updateVerifyPoll = 100 * time.Millisecond
+)
+
 // Manager 组合配置仓库与 cloudflared 进程管理
 type Manager struct {
 	st  *store.Store
-	bin binary
+	bin binaryService
 	fav *favicon.Cache
 
 	mu       sync.Mutex
 	inst     map[string]*instance
 	updating int32 // atomic bool，内核更新期间为 1，阻止新的 Start 调用
 	resetSrv int32 // atomic bool，SRV.US 域名重置（轮换 SSH 密钥）期间为 1，阻止新的 Start 调用
+
+	// newProviderFn 仅测试使用：替换真实的 cloudflared / SRV.US provider 构造
+	newProviderFn func(cfg store.Tunnel, localAddr string, in *instance) provider
 }
 
 // NewManager 创建管理器
 func NewManager(st *store.Store) *Manager {
-	m := &Manager{st: st, inst: make(map[string]*instance)}
+	m := &Manager{st: st, bin: &binary{}, inst: make(map[string]*instance)}
 	// favicon 缓存加载失败不影响主流程
 	if fc, err := favicon.New(); err == nil {
 		m.fav = fc
@@ -148,9 +172,9 @@ func (m *Manager) DownloadBinary(ctx context.Context) error { return m.bin.Downl
 func (m *Manager) LatestVersion(ctx context.Context) (string, error) { return m.bin.LatestVersion(ctx) }
 
 // UpdateBinary 更新 cloudflared 内核：先把最新版本下载到临时文件（期间隧道保持运行），
-// 下载成功后停止全部隧道、替换可执行文件，最后重启所有更新前正在运行的隧道。
+// 下载并校验新内核可执行后再停止全部隧道、替换可执行文件，最后重启所有更新前正在运行的隧道。
+// 若安装失败或重启后校验发现新内核无法运行，自动回滚旧内核并恢复隧道。
 // 返回是否实际执行了更新（已是最新时 updated=false）。
-// 仅在停止-替换窗口内通过 atomic 标记阻止新的 Start 调用，避免旧进程占用文件导致替换失败。
 func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 	latest, err := m.bin.LatestVersion(ctx)
 	if err != nil {
@@ -166,6 +190,10 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 	if err := m.bin.DownloadToTemp(ctx); err != nil {
 		return false, err
 	}
+	// 安装前校验新文件可执行，避免损坏文件导致停掉隧道后又装不上
+	if err := m.bin.VerifyDownload(); err != nil {
+		return false, err
+	}
 
 	// 进入停止-替换窗口，禁止新的 Start
 	if !atomic.CompareAndSwapInt32(&m.updating, 0, 1) {
@@ -174,44 +202,114 @@ func (m *Manager) UpdateBinary(ctx context.Context) (updated bool, err error) {
 
 	// 记录更新前正在运行的 cloudflared 隧道，更新后自动恢复（不限于 autoStart）。
 	// SRV.US 隧道不依赖 cloudflared，更新内核时不停止也不重启。
+	running := m.collectRunningCloudflared()
+	m.stopCloudflaredTunnels()
+
+	// 替换可执行文件后解除启动限制
+	installErr := m.bin.Install()
+	atomic.StoreInt32(&m.updating, 0)
+
+	// 无论替换成功与否都重启更新前正在运行的隧道（Install 内部已在失败时恢复旧内核）。
+	m.restartTunnels(running)
+	if installErr != nil {
+		return false, installErr
+	}
+
+	// 重启后健康检查：若新内核无法运行则回滚旧内核并恢复隧道
+	if verifyErr := m.waitUpdatedBinary(ctx, running); verifyErr != nil {
+		if !atomic.CompareAndSwapInt32(&m.updating, 0, 1) {
+			return false, errors.New("内核更新已在进行中")
+		}
+		// 回滚前先停掉残留的 cloudflared 进程，释放文件占用（Windows 无法覆盖运行中的可执行文件）
+		m.stopCloudflaredTunnels()
+		rollbackErr := m.bin.Rollback()
+		atomic.StoreInt32(&m.updating, 0)
+		m.restartTunnels(running)
+		if rollbackErr != nil {
+			return false, fmt.Errorf("新内核启动校验失败（%v），且回滚旧内核失败: %w", verifyErr, rollbackErr)
+		}
+		return false, fmt.Errorf("新内核启动校验失败，已自动回滚旧内核: %w", verifyErr)
+	}
+	return true, nil
+}
+
+// collectRunningCloudflared 收集当前处于活动状态的 cloudflared 隧道 ID
+func (m *Manager) collectRunningCloudflared() map[string]bool {
 	running := make(map[string]bool)
 	for _, item := range m.List() {
 		if item.IsSrvus() {
 			continue
 		}
-		if item.State == StateRunning || item.State == StateStarting || item.State == StatePaused || item.State == StateReconnecting {
+		switch item.State {
+		case StateRunning, StateStarting, StatePaused, StateReconnecting:
 			running[item.ID] = true
 		}
 	}
+	return running
+}
 
-	// 停止 cloudflared 隧道，释放对可执行文件的占用（Windows 下无法覆盖正在运行的文件）
+// stopCloudflaredTunnels 停止全部 cloudflared 隧道，SRV.US 隧道不受影响
+func (m *Manager) stopCloudflaredTunnels() {
 	for _, cfg := range m.st.List() {
 		if cfg.IsSrvus() {
 			continue
 		}
 		m.Stop(cfg.ID)
 	}
+}
 
-	// 替换可执行文件后解除启动限制
-	installErr := m.bin.Install()
-	atomic.StoreInt32(&m.updating, 0)
-
-	// 无论替换成功与否都重启更新前正在运行的隧道（替换失败时旧内核仍在原位，可正常拉起）。
-	// 重启放到后台异步进行，避免隧道较多时接口长时间阻塞；失败原因会记录到对应隧道的状态与日志
+// restartTunnels 后台重新启动指定隧道；失败原因由对应隧道状态和日志记录
+func (m *Manager) restartTunnels(running map[string]bool) {
 	for _, cfg := range m.st.List() {
 		if cfg.IsSrvus() || !running[cfg.ID] {
 			continue
 		}
 		m.startAsync(cfg.ID)
 	}
-	if installErr != nil {
-		return false, installErr
+}
+
+// waitUpdatedBinary 等待被重启的隧道离开启动中，并确认新内核仍可执行。
+// 隧道失败但内核可执行时视为网络/配置问题，不误判回滚；等待超时但内核正常也不回滚。
+func (m *Manager) waitUpdatedBinary(ctx context.Context, running map[string]bool) error {
+	if len(running) == 0 {
+		return m.bin.Verify()
 	}
-	return true, nil
+	deadline := time.Now().Add(updateVerifyWait)
+	for {
+		allSettled := true
+		hasError := false
+		for id := range running {
+			cfg, ok := m.st.Get(id)
+			if !ok {
+				continue
+			}
+			switch m.itemOf(cfg).State {
+			case StateStarting:
+				allSettled = false
+			case StateError:
+				hasError = true
+			}
+		}
+		if hasError {
+			return m.bin.Verify()
+		}
+		if allSettled || !time.Now().Before(deadline) {
+			return m.bin.Verify()
+		}
+		select {
+		case <-ctx.Done():
+			// 请求取消不代表内核异常；已安装完成，按当前内核可执行性判断
+			return m.bin.Verify()
+		case <-time.After(updateVerifyPoll):
+		}
+	}
 }
 
 // newProvider 按隧道类型选择接入方式
 func (m *Manager) newProvider(cfg store.Tunnel, localAddr string, in *instance) provider {
+	if m.newProviderFn != nil {
+		return m.newProviderFn(cfg, localAddr, in)
+	}
 	if cfg.IsSrvus() {
 		return m.newSrvusProvider(cfg, localAddr, in)
 	}
