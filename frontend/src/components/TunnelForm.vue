@@ -93,7 +93,7 @@ function onTokenPaste(e: ClipboardEvent) {
 <template>
   <form class="card" @submit.prevent="submit">
     <h2>{{ props.editing ? '编辑隧道' : '新增隧道' }}</h2>
-    <div class="grid">
+    <div class="grid" :class="{ 'grid-srvus': isSrvus, 'grid-named': isNamed }">
       <label>
         <span>隧道名称</span>
         <input v-model="form.name" placeholder="（选填）" />
@@ -139,7 +139,7 @@ function onTokenPaste(e: ClipboardEvent) {
       >重置SRV.US域名</button>
     </div>
     <p v-if="isSrvus" class="hint">
-      SRV.US隧道不支持路径前缀，地址中的路径部分会被忽略；公网域名由 SSH 密钥与隧道序号固定，重启后保持不变。
+      本地地址中的路径会保存并在申请隧道后拼接到公网地址末尾（如 /@admin）；申请时只使用协议、地址与端口。公网域名由 SSH 密钥与隧道序号固定，重启后保持不变。
     </p>
     <label class="check">
       <input v-model="form.autoStart" type="checkbox" />
@@ -180,9 +180,24 @@ label + label {
 
 .grid {
   display: grid;
-  grid-template-columns: 1fr auto auto 2fr;
+  grid-template-columns: minmax(150px, 1fr) auto auto minmax(220px, 2.2fr);
   gap: 12px;
   margin-top: 0;
+  align-items: end;
+}
+
+/* SRV.US：名称 / 类型 / 地址（占满剩余空间）/ 重置域名按钮 */
+.grid.grid-srvus {
+  grid-template-columns: minmax(150px, 1fr) auto minmax(220px, 2.2fr) auto;
+}
+
+/* 命名隧道：名称 / 类型 / Token（占满剩余空间） */
+.grid.grid-named {
+  grid-template-columns: minmax(150px, 1fr) auto minmax(220px, 2.2fr);
+}
+
+.grid label {
+  min-width: 0;
 }
 
 .grid label + label {
@@ -205,7 +220,9 @@ label + label {
 }
 
 @media (max-width: 720px) {
-  .grid {
+  .grid,
+  .grid.grid-srvus,
+  .grid.grid-named {
     grid-template-columns: 1fr;
   }
 }

@@ -41,7 +41,7 @@ type Tunnel struct {
 	Scheme        string `json:"scheme"` // http | https
 	Host          string `json:"host"`   // 本地地址，如 127.0.0.1
 	Port          int    `json:"port"`
-	Path          string `json:"path"`          // 可选路径前缀，如 /123/456/（SRV.US 隧道不支持）
+	Path          string `json:"path"`          // 可选路径前缀，如 /@admin，会拼接到公网地址末尾
 	EdgeIPVersion string `json:"edgeIpVersion"` // auto | 4 | 6，对应 cloudflared --edge-ip-version
 	AutoStart     bool   `json:"autoStart"`
 	Paused        bool   `json:"paused"`     // 暂停偏好，重启后恢复暂停状态
@@ -76,6 +76,23 @@ func (t Tunnel) Target() string {
 		host = "[" + host + "]"
 	}
 	return fmt.Sprintf("%s://%s:%d%s", t.Scheme, host, t.Port, t.Path)
+}
+
+// OriginTarget 拼出不含路径和查询参数的本地目标地址，用于申请隧道时只提交协议、地址与端口。
+func (t Tunnel) OriginTarget() string {
+	host := t.Host
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s://%s:%d", t.Scheme, host, t.Port)
+}
+
+// PublicURL 把保存的路径拼接到公网地址末尾；命名隧道没有本地路径，原样返回。
+func (t Tunnel) PublicURL(base string) string {
+	if base == "" || t.IsNamed() || t.Path == "" {
+		return base
+	}
+	return strings.TrimRight(base, "/") + t.Path
 }
 
 // EdgeIPArg 返回 cloudflared --edge-ip-version 的参数值；空/未知值一律按 IPv4 处理
@@ -162,10 +179,7 @@ func (t *Tunnel) Normalize() error {
 	if strings.ContainsAny(t.Host, " /\\?#") {
 		return errors.New("本地地址格式不合法")
 	}
-	if t.Type == TypeSrvus {
-		// SRV.US 隧道公网地址由密钥与序号固定，不支持路径前缀
-		t.Path = ""
-	} else if t.Path != "" {
+	if t.Path != "" {
 		if !strings.HasPrefix(t.Path, "/") {
 			t.Path = "/" + t.Path
 		}

@@ -111,7 +111,8 @@ func (m *Manager) startOnce(ctx context.Context, id string) error {
 	var proxy *localProxy
 	localAddr := ""
 	if !cfg.IsNamed() {
-		proxy = newLocalProxy(cfg.Target())
+		// 申请隧道时先剥离路径：只把协议、地址与端口交给本地代理，路径在拿到公网地址后再拼接
+		proxy = newLocalProxy(cfg.OriginTarget())
 		addr, err := proxy.start()
 		if err != nil {
 			m.markError(in, err)
@@ -154,9 +155,10 @@ func (m *Manager) startOnce(ctx context.Context, id string) error {
 		return err
 	}
 
+	publicURL := cfg.PublicURL(url)
 	in.mu.Lock()
 	in.prov = prov
-	in.url = url
+	in.url = publicURL
 	in.pid = prov.PID()
 	in.state = StateRunning
 	if proxy != nil && cfg.Paused {
@@ -167,8 +169,8 @@ func (m *Manager) startOnce(ctx context.Context, id string) error {
 	exitCh := in.exitCh
 	in.mu.Unlock()
 
-	if url != "" {
-		in.appendLog("隧道地址: " + url)
+	if publicURL != "" {
+		in.appendLog("隧道地址: " + publicURL)
 	} else if cfg.IsNamed() {
 		in.appendLog("命名隧道连接已建立")
 	}

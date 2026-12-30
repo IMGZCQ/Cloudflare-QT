@@ -503,7 +503,7 @@ onUnmounted(() => {
       />
     </div>
 
-    <ModalShell v-if="viewMode !== 'list' && editing" :title="'编辑隧道'" @close="closeForm">
+    <ModalShell v-if="viewMode !== 'list' && editing" class="edit-modal" :title="'编辑隧道'" @close="closeForm">
       <TunnelForm
         :editing="editing"
         @submit="submitForm"
@@ -610,6 +610,11 @@ onUnmounted(() => {
   background: var(--ok);
   border-color: var(--ok);
   color: var(--on-ok);
+}
+
+/* 编辑弹窗适当加宽，给地址栏和按钮留出空间 */
+.edit-modal :deep(.box) {
+  max-width: 860px;
 }
 
 /* 卡片/极简模式下日志弹窗与列表模式同宽 */

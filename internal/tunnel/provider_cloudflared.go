@@ -83,7 +83,7 @@ func (p *cloudflaredProvider) Start(ctx context.Context) (string, error) {
 	if cfg.IsNamed() {
 		p.deps.logf("启动 cloudflared 命名隧道（Token 模式）")
 	} else {
-		p.deps.logf("启动 cloudflared，目标 " + cfg.Target())
+		p.deps.logf("启动 cloudflared，目标 " + cfg.OriginTarget())
 	}
 
 	readyCh := make(chan string, 1)

@@ -318,7 +318,7 @@ func (m *Manager) newProvider(cfg store.Tunnel, localAddr string, in *instance) 
 		cfg:       cfg,
 		localAddr: localAddr,
 		logf:      in.appendLog,
-		setURL:    func(u string) { m.setInstanceURL(in, prov, u) },
+		setURL:    func(u string) { m.setInstanceURL(in, prov, u, cfg) },
 	})
 	return prov
 }
@@ -330,7 +330,7 @@ func (m *Manager) newSrvusProvider(cfg store.Tunnel, localAddr string, in *insta
 		cfg:       cfg,
 		localAddr: localAddr,
 		logf:      in.appendLog,
-		setURL:    func(u string) { m.setInstanceURL(in, prov, u) },
+		setURL:    func(u string) { m.setInstanceURL(in, prov, u, cfg) },
 		linkDown:  func(reason string) { m.setLinkDown(in, prov, reason) },
 		linkUp:    func() { m.setLinkUp(in, prov) },
 	})
@@ -371,9 +371,10 @@ func (m *Manager) setLinkUp(in *instance, prov provider) {
 	in.lastError = ""
 }
 
-// setInstanceURL 运行中更新公网地址（命名隧道云端下发 / SRV.US 重连后回填）。
+// setInstanceURL 运行中更新公网地址（命名隧道云端下发 / SRV.US 重连后回填），并按配置拼接路径。
 // 仅当 prov 仍是该隧道当前 provider 时生效，避免旧 provider 的延迟回调污染新一轮运行态。
-func (m *Manager) setInstanceURL(in *instance, prov provider, u string) {
+func (m *Manager) setInstanceURL(in *instance, prov provider, u string, cfg store.Tunnel) {
+	u = cfg.PublicURL(u)
 	in.mu.Lock()
 	if in.prov != prov {
 		in.mu.Unlock()

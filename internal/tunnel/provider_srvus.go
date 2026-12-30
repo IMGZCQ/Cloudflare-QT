@@ -80,7 +80,7 @@ func (p *srvusProvider) Start(ctx context.Context) (string, error) {
 	if cfg.SrvusIndex <= 0 {
 		return "", errors.New("SRV.US 隧道缺少序号")
 	}
-	p.deps.logf("启动 SRV.US 隧道（SSH 远程转发），目标 " + cfg.Target())
+	p.deps.logf("启动 SRV.US 隧道（SSH 远程转发），目标 " + cfg.OriginTarget())
 
 	connCtx, cancel := p.connectContext(ctx)
 	defer cancel()

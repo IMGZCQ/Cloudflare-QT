@@ -111,3 +111,48 @@ func TestTargetIPv4Unchanged(t *testing.T) {
 		t.Fatalf("target = %q", got)
 	}
 }
+
+func TestNormalizeKeepsPathForSrvus(t *testing.T) {
+	parsed, err := ParseTarget("http://127.0.0.1:19188/@admin")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	parsed.Type = TypeSrvus
+	parsed.SrvusIndex = 1
+	if err := parsed.Normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if parsed.Path != "/@admin" {
+		t.Fatalf("path = %q, want /@admin", parsed.Path)
+	}
+	if got := parsed.Target(); got != "http://127.0.0.1:19188/@admin" {
+		t.Fatalf("target = %q", got)
+	}
+	if got := parsed.OriginTarget(); got != "http://127.0.0.1:19188" {
+		t.Fatalf("origin target = %q", got)
+	}
+	if got := parsed.PublicURL("https://abc.srv.us/"); got != "https://abc.srv.us/@admin" {
+		t.Fatalf("public url = %q", got)
+	}
+}
+
+func TestNormalizeAddsLeadingSlashAndRejectsFragment(t *testing.T) {
+	tun := Tunnel{Type: TypeSrvus, Scheme: "http", Host: "127.0.0.1", Port: 19188, Path: "admin", SrvusIndex: 1}
+	if err := tun.Normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if tun.Path != "/admin" {
+		t.Fatalf("path = %q, want /admin", tun.Path)
+	}
+	bad := Tunnel{Type: TypeSrvus, Scheme: "http", Host: "127.0.0.1", Port: 19188, Path: "/admin#x", SrvusIndex: 1}
+	if err := bad.Normalize(); err == nil {
+		t.Fatal("expected fragment path to be rejected")
+	}
+}
+
+func TestNamedTunnelPublicURLIgnoresPath(t *testing.T) {
+	tun := Tunnel{Type: TypeNamed, Path: "/@admin"}
+	if got := tun.PublicURL("https://named.example.com"); got != "https://named.example.com" {
+		t.Fatalf("public url = %q", got)
+	}
+}
